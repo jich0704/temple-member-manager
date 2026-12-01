@@ -369,6 +369,29 @@ npm run build
 
 ---
 
+# [ ~ 12.01]
+
+## 1. 마스터 관리자 사찰 계정 목록 조회 및 활성/비활성 관리
+- **Cloud Functions 추가 및 런타임 업그레이드** (`functions/index.js`, `functions/package.json`):
+  - `listTempleAccounts`: 마스터 관리자(`masterAdmin: true`) 권한 검증 후 등록된 사찰 계정 목록(사찰명, 아이디, 활성 상태, 생성일, 최근 접속일) 반환
+  - `setTempleAccountActive`: 사찰 계정의 Firebase Auth `disabled` 상태와 Firestore `temples/{uid}.isActive` 상태를 동시에 전환 (비활성화 시 리프레시 토큰 즉시 무효화)
+  - Cloud Functions 런타임을 Node.js 20 → **Node.js 22**로 업그레이드
+- **마스터 관리자 화면 기능 확장** (`src/components/MasterAdminPage.tsx`, `src/service/firebaseSyncService.ts`):
+  - 전체/활성/비활성 사찰 요약 통계 및 등록된 사찰 계정 목록 테이블 추가
+  - 목록에서 사찰별 사용 권한을 즉시 켜고 끌 수 있는 ON/OFF 토글 스위치 및 새로고침 기능 추가
+
+## 2. Firebase 원클릭 운영 셋업 스크립트 추가 (`npm run firebase:setup`)
+- `scripts/setup-firebase.mjs` 추가: 새 운영 Firebase 프로젝트 연동 시 아래 절차를 명령어 한 줄로 대화형 자동 처리
+  1. Firebase CLI 로그인 및 프로젝트 웹 앱 SDK 설정 조회 → `.env` 자동 생성
+  2. Firestore 보안 규칙(`firestore.rules`) 및 Cloud Functions 일괄 배포
+  3. 서비스 계정 JSON 키를 이용한 운영 마스터 계정 자동 생성
+  4. 선택 시 즉시 `npm run dist`로 Windows 운영 설치본(`.exe`) 빌드
+
+## 3. Git 무시 규칙 정리
+- `.gitignore`의 `/node_modules`를 `node_modules/`로 변경하여 `functions/node_modules` 등 하위 폴더 의존성이 Git 변경 목록에 포함되지 않도록 수정
+
+---
+
 # 주요사항 체크리스트
 - MDB 연동 시 신규 감지 테스트: `ReceiveMember` 테이블에 신규 행 INSERT 후 감지 주기 이후 이력 확인
 - MDB 연동 시 수정 감지 테스트: `Member` 테이블 `UpdateDt = Now()` UPDATE 후 수정 보정 주기 이후 이력 확인

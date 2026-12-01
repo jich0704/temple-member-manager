@@ -72,3 +72,65 @@ exports.createTempleAccount = onCall({ region: 'asia-northeast3' }, async (reque
   logger.info('Temple account created by master administrator.', { createdUid: user.uid, creatorUid: request.auth.uid });
   return { uid: user.uid, loginId, templeName, email };
 });
+
+function toIsoStringOrNull(value) {
+  if (!value) return null;
+  if (typeof value === 'string') return value;
+  if (typeof value.toDate === 'function') return value.toDate().toISOString();
+  return null;
+}
+
+exports.listTempleAccounts = onCall({ region: 'asia-northeast3' }, async (request) => {
+  if (request.auth?.token?.masterAdmin !== true) {
+    throw new HttpsError('permission-denied', '마스터 관리자만 사찰 계정 목록을 조회할 수 있습니다.');
+  }
+
+  const db = getFirestore();
+  const snapshot = await db.collection('temples').get();
+  const accounts = snapshot.docs.map((docSnap) => {
+    const data = docSnap.data() || {};
+    return {
+      uid: docSnap.id,
+      loginId: typeof data.loginId === 'string' ? data.loginId : '',
+      templeName: typeof data.templeName === 'string' ? data.templeName : '',
+      isActive: data.isActive === true,
+      createdAt: toIsoStringOrNull(data.createdAt),
+      lastLoginAt: toIsoStringOrNull(data.lastLoginAt),
+      appVersion: typeof data.appVersion === 'string' ? data.appVersion : null,
+    };
+  });
+
+  accounts.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  return { accounts };
+});
+
+exports.setTempleAccountActive = onCall({ region: 'asia-northeast3' }, async (request) => {
+  if (request.auth?.token?.masterAdmin !== true) {
+    throw new HttpsError('permission-denied', '마스터 관리자만 사찰 계정 상태를 변경할 수 있습니다.');
+  }
+
+  const uid = requireText(request.data?.uid, '사찰 UID', 128);
+  const isActive = request.data?.isActive;
+  if (typeof isActive !== 'boolean') {
+    throw new HttpsError('invalid-argument', '활성 상태 값이 올바르지 않습니다.');
+  }
+
+  const auth = getAuth();
+  const db = getFirestore();
+
+  await auth.updateUser(uid, { disabled: !isActive });
+  if (!isActive) {
+    await auth.revokeRefreshTokens(uid).catch(() => {});
+  }
+  await db.collection('temples').doc(uid).set(
+    {
+      isActive,
+      updatedAt: FieldValue.serverTimestamp(),
+      updatedBy: request.auth.uid,
+    },
+    { merge: true }
+  );
+
+  logger.info('Temple account status updated by master administrator.', { targetUid: uid, isActive, actorUid: request.auth.uid });
+  return { uid, isActive };
+});

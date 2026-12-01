@@ -127,6 +127,7 @@ body,
   }
   body {
     @apply bg-background text-foreground;
+    font-family: 'Toss Product Sans', 'Pretendard Variable', Pretendard, -apple-system, BlinkMacSystemFont, system-ui, Roboto, sans-serif;
   }
 }
 

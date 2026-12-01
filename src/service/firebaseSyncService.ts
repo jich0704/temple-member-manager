@@ -308,6 +308,16 @@ export interface CreatedTempleAccount {
   email: string;
 }
 
+export interface ManagedTempleAccount {
+  uid: string;
+  loginId: string;
+  templeName: string;
+  isActive: boolean;
+  createdAt: string | null;
+  lastLoginAt: string | null;
+  appVersion: string | null;
+}
+
 /** 마스터 관리자만 호출 가능한 Cloud Function으로 사찰 인증 계정과 승인 문서를 함께 만든다. */
 export async function createTempleAccount(input: CreateTempleAccountInput): Promise<CreatedTempleAccount> {
   if (!functions) throw new Error('Firebase 관리자 기능이 설정되지 않았습니다.');
@@ -320,6 +330,37 @@ export async function createTempleAccount(input: CreateTempleAccountInput): Prom
     if (code.endsWith('permission-denied')) throw new Error('마스터 관리자 권한이 필요합니다.');
     if (code.endsWith('already-exists')) throw new Error('이미 사용 중인 사찰 아이디입니다.');
     throw new Error(error?.message || '사찰 계정을 만들지 못했습니다.');
+  }
+}
+
+/** 마스터 관리자 전용: 등록된 사찰 계정 목록 조회 */
+export async function listTempleAccounts(): Promise<ManagedTempleAccount[]> {
+  if (!functions) throw new Error('Firebase 관리자 기능이 설정되지 않았습니다.');
+  const callable = httpsCallable<void, { accounts: ManagedTempleAccount[] }>(functions, 'listTempleAccounts');
+  try {
+    const result = await callable();
+    return result.data?.accounts ?? [];
+  } catch (error: any) {
+    const code = String(error?.code || '');
+    if (code.endsWith('permission-denied')) throw new Error('마스터 관리자 권한이 필요합니다.');
+    throw new Error(error?.message || '사찰 계정 목록을 불러오지 못했습니다.');
+  }
+}
+
+/** 마스터 관리자 전용: 사찰 계정 활성/비활성 전환 */
+export async function setTempleAccountActive(uid: string, isActive: boolean): Promise<{ uid: string; isActive: boolean }> {
+  if (!functions) throw new Error('Firebase 관리자 기능이 설정되지 않았습니다.');
+  const callable = httpsCallable<{ uid: string; isActive: boolean }, { uid: string; isActive: boolean }>(
+    functions,
+    'setTempleAccountActive'
+  );
+  try {
+    const result = await callable({ uid, isActive });
+    return result.data;
+  } catch (error: any) {
+    const code = String(error?.code || '');
+    if (code.endsWith('permission-denied')) throw new Error('마스터 관리자 권한이 필요합니다.');
+    throw new Error(error?.message || '사찰 계정 상태를 변경하지 못했습니다.');
   }
 }
 
