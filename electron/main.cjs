@@ -34,7 +34,7 @@ const initStore = () => {
     fileExtension: 'json',
     defaults: {
       warningDays: 30,
-      criticalDays: 7,
+      criticalDays: 14,
       warningColor: 'from-blue-500 to-blue-600',
       criticalColor: 'from-red-500 to-red-600',
       safeColor: 'from-green-500 to-emerald-500',

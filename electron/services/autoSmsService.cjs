@@ -13,10 +13,9 @@ function getMessageByteLength(text) {
 }
 
 function applyMacros(template, member) {
-  let finalMessage = template;
-  Object.keys(member).forEach((key) => {
-    const regex = new RegExp(`{${key}}`, 'g');
-    finalMessage = finalMessage.replace(regex, String(member[key] || ''));
+  let finalMessage = String(template || '');
+  Object.keys(member || {}).forEach((key) => {
+    finalMessage = finalMessage.split(`{${key}}`).join(String(member[key] ?? ''));
   });
   return finalMessage;
 }
@@ -32,6 +31,7 @@ module.exports = function setupAutoSmsService(ipcMain, store, settingsStore, app
   });
 
   let autoSmsTimer = null;
+  let isAutoSmsRunning = false;
 
   function startAutoSmsScheduler() {
     if (autoSmsTimer) clearInterval(autoSmsTimer);
@@ -44,6 +44,7 @@ module.exports = function setupAutoSmsService(ipcMain, store, settingsStore, app
   }
 
   async function checkAndRunAutoSms() {
+    if (isAutoSmsRunning) return;
     const config = store.get('autoSmsConfig');
     if (!config || !config.enabled || !config.time) return;
 
@@ -60,10 +61,16 @@ module.exports = function setupAutoSmsService(ipcMain, store, settingsStore, app
 
     // 설정된 시간 이후인지 확인
     if (currentHour > targetHour || (currentHour === targetHour && currentMin >= targetMin)) {
-      console.log(`[AutoSms] 설정 시간(${config.time})이 되었으므로 문자를 발송합니다.`);
-      const result = await executeAutoSms(config);
-      if (result.ok) {
-        store.set('lastAutoSmsRunDate', todayStr);
+      isAutoSmsRunning = true;
+      try {
+        console.log(`[AutoSms] 설정 시간(${config.time})이 되었으므로 문자를 발송합니다.`);
+        const result = await executeAutoSms(config);
+        // 솔라피 설정 누락 등 치명적 실행 불가 외에는 당일 실행 완료로 기록해 60초 무한 재시도를 방지한다.
+        if (result.ok || result.attempted) {
+          store.set('lastAutoSmsRunDate', todayStr);
+        }
+      } finally {
+        isAutoSmsRunning = false;
       }
     }
   }
@@ -102,7 +109,8 @@ module.exports = function setupAutoSmsService(ipcMain, store, settingsStore, app
     }
 
     let allRulesSucceeded = true;
-    for (const rule of config.rules) {
+    const rules = Array.isArray(config.rules) ? config.rules : [];
+    for (const rule of rules) {
       if (!rule.enabled || !rule.template) continue;
 
       let validTargets = [];
@@ -118,12 +126,12 @@ module.exports = function setupAutoSmsService(ipcMain, store, settingsStore, app
         const expireStr = String(member['최종납부월'] || member['납부만료월'] || '').trim();
         if (!expireStr) continue;
 
-        const [yyyy, mm] = expireStr.split(/[-.]/).map(Number);
-        if (!yyyy || !mm) continue;
+        const [yyyy, mm] = expireStr.split(/[-./]/).map(Number);
+        if (!yyyy || !mm || mm < 1 || mm > 12) continue;
 
-        const expireDate = new Date(yyyy, mm, 0, 23, 59, 59, 999);
+        const expireDate = new Date(yyyy, mm, 0, 0, 0, 0, 0);
         const diffMs = expireDate.getTime() - today.getTime();
-        const diffDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+        const diffDays = Math.round(diffMs / (1000 * 60 * 60 * 24));
 
         let shouldSend = false;
         if (rule.type === '1month' && diffDays > 14 && diffDays <= 30) shouldSend = true;
@@ -134,8 +142,9 @@ module.exports = function setupAutoSmsService(ipcMain, store, settingsStore, app
           const shindoNo = member['신도번호'] || '';
           const daeju = member['대주'] || '';
           const dongchamja = member['동참자'] || '';
+          const lampNo = member['인등번호'] || member.index || rawPhone;
           
-          const uniqueKey = `${shindoNo}_${daeju}_${dongchamja}`;
+          const uniqueKey = `${memberLoc}_${lampNo}_${shindoNo}_${daeju}_${dongchamja}`;
           const duplicateKey = `${uniqueKey}_${rule.type}_${yyyy}-${String(mm).padStart(2, '0')}`;
           
           if (!autoSmsLog[duplicateKey]) {
@@ -270,7 +279,7 @@ module.exports = function setupAutoSmsService(ipcMain, store, settingsStore, app
         allRulesSucceeded = false;
       }
     }
-    return { ok: allRulesSucceeded };
+    return { ok: allRulesSucceeded, attempted: true };
   }
 
   // start the scheduler immediately

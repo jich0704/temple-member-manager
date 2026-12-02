@@ -35,6 +35,8 @@ interface Props {
   itemsPerPage: number;
   isLoading?: boolean;
   sortConfig: { key: string; direction: 'asc' | 'desc' } | null;
+  searchQuery?: string;
+  filterResetKey?: string;
   onPageChange: (page: number) => void;
   onItemsPerPageChange: (val: number) => void;
   onSortChange: (key: string, direction: 'asc' | 'desc' | null) => void;
@@ -46,14 +48,26 @@ interface Props {
 
 const MemberTable = ({ 
   members, totalCount, totalPages, currentPage, itemsPerPage, isLoading = false, sortConfig,
+  searchQuery = '', filterResetKey = '',
   onPageChange, onItemsPerPageChange, onSortChange, onSearchChange,
   onDeleteMembers, onSendSelected, settings 
 }: Props) => {
   // 페이지를 넘어 선택한 회원도 발송/삭제 대상에 포함하도록 회원 객체를 함께 유지한다.
   const [selectedMembers, setSelectedMembers] = useState<Map<string, Member>>(new Map());
   const [modalState, setModalState] = useState<{ isOpen: boolean; title: string; message: string; onConfirm: () => void } | null>(null);
-  const [localSearch, setLocalSearch] = useState('');
+  const [localSearch, setLocalSearch] = useState(searchQuery);
+  const isFirstSearchMount = useRef(true);
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  // 외부(카드 클릭 등)에서 searchQuery가 초기화되면 입력창도 동기화
+  useEffect(() => {
+    setLocalSearch(searchQuery);
+  }, [searchQuery]);
+
+  // 위치/필터/검색 변경 시 이전 선택 목록 초기화
+  useEffect(() => {
+    setSelectedMembers(new Map());
+  }, [filterResetKey]);
 
   // 페이지/데이터 바뀔 때 스크롤 최상단으로
   useEffect(() => {
@@ -62,8 +76,13 @@ const MemberTable = ({
     }
   }, [currentPage, itemsPerPage, isLoading]);
 
-  // Debounce search
+  // Debounce search (초기 마운트 시 불필요한 호출 방지)
   useEffect(() => {
+    if (isFirstSearchMount.current) {
+      isFirstSearchMount.current = false;
+      return;
+    }
+    if (localSearch === searchQuery) return;
     const timer = setTimeout(() => {
       onSearchChange(localSearch);
     }, 300);
@@ -456,21 +475,21 @@ const StatusDisplay = ({ status, lastPaymentMonth, settings }: { status: string;
     return <StatusBadge text={status} colorClass={status === '비활동' || status === '종료' ? settings.expiredColor : settings.safeColor} />;
   }
 
-  const [yearStr, monthStr] = lastPaymentMonth.split(/[-.]/);
-  if (!yearStr || !monthStr) {
+  const [yearStr, monthStr] = lastPaymentMonth.trim().split(/[-./]/);
+  const year = parseInt(yearStr || '', 10);
+  const month = parseInt(monthStr || '', 10);
+  if (!Number.isFinite(year) || !Number.isFinite(month) || month < 1 || month > 12) {
     return <StatusBadge text={status} colorClass={settings.expiredColor} />;
   }
 
-  const year = parseInt(yearStr, 10);
-  const month = parseInt(monthStr, 10);
-  const targetDate = new Date(year, month, 0); // 월말
-  targetDate.setHours(23, 59, 59, 999);
+  const targetDate = new Date(year, month, 0); // 월말 00:00:00
+  targetDate.setHours(0, 0, 0, 0);
 
   const today = new Date();
   today.setHours(0, 0, 0, 0);
 
   const diffTime = targetDate.getTime() - today.getTime();
-  const daysLeft = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+  const daysLeft = Math.round(diffTime / (1000 * 60 * 60 * 24));
 
   let resultText = '활동';
   let colorClass = '';

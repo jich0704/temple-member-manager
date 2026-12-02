@@ -191,7 +191,7 @@ const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onO
   return (
     <div className="menu-font-scope relative" style={menuFontStyle}>
       {/* 우측 상단 솔라피 잔액, 로그인 계정 및 버전 표시 */}
-      <div className="absolute -top-4 right-0 flex items-center gap-2">
+      <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
         <span
           className="text-[11px] font-semibold text-slate-400 bg-slate-100/80 border border-slate-200/80 rounded-full px-2.5 py-1 select-none"
           title={`현재 버전: v${appVersion}`}
@@ -336,6 +336,22 @@ const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onO
             </button>
           </div>
         </div>
+
+        {/* 계정 설정 박스 (마스터 또는 계정 생성 권한이 있는 사찰 계정만 표시) */}
+        {(account?.isMasterAdmin || account?.canCreateTemple) && onOpenMasterAdmin && (
+          <div className="flex flex-col gap-1.5">
+            <span className="text-xs font-bold text-slate-500 px-1">계정 설정</span>
+            <div className="flex items-center bg-white border border-slate-200 rounded-lg shadow-sm p-1">
+              <button
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 rounded-md transition-colors group"
+                onClick={onOpenMasterAdmin}
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-blue-600 group-hover:scale-110 transition-transform" />
+                <span>계정 발급</span>
+              </button>
+            </div>
+          </div>
+        )}
 
       </div>
 

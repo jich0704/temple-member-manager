@@ -871,7 +871,11 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
           const elapsedMs = Date.now() - startedAt;
           const syncedAt = correctionSync?.syncedAt || newSync.syncedAt || new Date().toISOString();
           if (correctionSync) settingsStore.set('mdbSync.lastUpdateScanAt', syncedAt);
-          const rowCount = correctionSync?.rowCount ?? newSync.rowCount;
+          const previousRowCount = Number(settingsStore.get('mdbSync.lastRowCount') || 0);
+          const rowCount =
+            (correctionSync && correctionSync.sourceRows > 0 ? correctionSync.rowCount : 0) ||
+            (newSync.sourceRows > 0 ? newSync.rowCount : 0) ||
+            previousRowCount;
           rememberSyncMeta({ syncedAt, rowCount, elapsedMs });
           const message = correctionSync
             ? `MDB 신규 ${newSync.sourceRows.toLocaleString()}건 / 보정 ${correctionSync.sourceRows.toLocaleString()}건 반영 완료`

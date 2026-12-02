@@ -134,7 +134,7 @@ module.exports = function setupSmsService(ipcMain, settingsStore, app) {
       }
       
       const messageService = new SolapiMessageService(settings.solapiApiKey, settings.solapiApiSecret);
-      const { targets, message, imageBase64 } = payload;
+      const { targets, message, imageBase64 } = payload || {};
       if (!Array.isArray(targets) || targets.length === 0) {
         throw new Error('발송 대상이 없습니다.');
       }
@@ -144,17 +144,21 @@ module.exports = function setupSmsService(ipcMain, settingsStore, app) {
       
       // 화면에서 입력한 템플릿 길이와 실제 발송 본문의 길이는 다를 수 있다.
       // 수신자별 매크로 치환을 마친 뒤 메인 프로세스에서 다시 검증한다.
+      const senderNumber = String(settings.solapiSenderNumber || '').replace(/[^0-9]/g, '');
       const invalidTargets = [];
       const messages = [];
       for (const t of targets) {
         let finalMessage = message;
-        Object.keys(t).forEach((key) => {
-          const regex = new RegExp(`{${key}}`, 'g');
-          finalMessage = finalMessage.replace(regex, String(t[key] || ''));
+        Object.keys(t || {}).forEach((key) => {
+          finalMessage = finalMessage.split(`{${key}}`).join(String(t[key] ?? ''));
         });
 
-        const rawPhone = t.phone || t['휴대폰'] || t['전화번호'] || t['연락처'] || '';
+        const rawPhone = t?.phone || t?.['휴대폰'] || t?.['전화번호'] || t?.['연락처'] || '';
         const phone = String(rawPhone).replace(/[^0-9]/g, '');
+        if (!phone) {
+          invalidTargets.push({ phone: '', error: '전화번호가 비어 있습니다.' });
+          continue;
+        }
         const byteLength = getMessageByteLength(finalMessage);
         if (!finalMessage.trim()) {
           invalidTargets.push({ phone, error: '매크로 치환 후 메시지 내용이 비어 있습니다.' });
@@ -169,7 +173,7 @@ module.exports = function setupSmsService(ipcMain, settingsStore, app) {
         }
         const msgObj = {
           to: phone,
-          from: settings.solapiSenderNumber.replace(/[^0-9]/g, ''),
+          from: senderNumber,
           text: finalMessage,
         };
         messages.push(msgObj);

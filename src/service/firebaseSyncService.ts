@@ -31,6 +31,7 @@ export interface TempleAccount {
   isActive: boolean;
   isLocalMode?: boolean;
   isMasterAdmin?: boolean;
+  canCreateTemple?: boolean;
 }
 
 export type ErrorLogCategory = 'MDB_SYNC' | 'SMS_SEND' | 'AUTO_SMS' | 'APP_RUNTIME';
@@ -143,6 +144,7 @@ async function getApprovedTempleAccount(user: User): Promise<TempleAccount | nul
     templeName: typeof data.templeName === 'string' ? data.templeName : user.email?.split('@')[0] || '사찰',
     isActive: true,
     isLocalMode: false,
+    canCreateTemple: data.canCreateTemple === true,
   };
 }
 
@@ -299,6 +301,7 @@ export interface CreateTempleAccountInput {
   loginId: string;
   templeName: string;
   password: string;
+  canCreateTemple?: boolean;
 }
 
 export interface CreatedTempleAccount {
@@ -306,6 +309,7 @@ export interface CreatedTempleAccount {
   loginId: string;
   templeName: string;
   email: string;
+  canCreateTemple?: boolean;
 }
 
 export interface ManagedTempleAccount {
@@ -313,9 +317,19 @@ export interface ManagedTempleAccount {
   loginId: string;
   templeName: string;
   isActive: boolean;
+  canCreateTemple: boolean;
+  createdByLoginId: string;
+  createdByName: string;
   createdAt: string | null;
   lastLoginAt: string | null;
   appVersion: string | null;
+  solapiBalance: number | null;
+  mdbStatus: {
+    state: string;
+    lastSyncAt: string | null;
+    rowCount: number | null;
+    lastError: string;
+  } | null;
 }
 
 /** 마스터 관리자만 호출 가능한 Cloud Function으로 사찰 인증 계정과 승인 문서를 함께 만든다. */
@@ -361,6 +375,32 @@ export async function setTempleAccountActive(uid: string, isActive: boolean): Pr
     const code = String(error?.code || '');
     if (code.endsWith('permission-denied')) throw new Error('마스터 관리자 권한이 필요합니다.');
     throw new Error(error?.message || '사찰 계정 상태를 변경하지 못했습니다.');
+  }
+}
+
+export interface UpdateTempleAccountInput {
+  uid: string;
+  templeName?: string;
+  canCreateTemple?: boolean;
+  password?: string;
+}
+
+/** 마스터 관리자 전용: 사찰명, 발급권한, 비밀번호 수정 */
+export async function updateTempleAccount(
+  input: UpdateTempleAccountInput
+): Promise<{ uid: string; templeName?: string; canCreateTemple?: boolean; passwordReset: boolean }> {
+  if (!functions) throw new Error('Firebase 관리자 기능이 설정되지 않았습니다.');
+  const callable = httpsCallable<
+    UpdateTempleAccountInput,
+    { uid: string; templeName?: string; canCreateTemple?: boolean; passwordReset: boolean }
+  >(functions, 'updateTempleAccount');
+  try {
+    const result = await callable(input);
+    return result.data;
+  } catch (error: any) {
+    const code = String(error?.code || '');
+    if (code.endsWith('permission-denied')) throw new Error('마스터 관리자 권한이 필요합니다.');
+    throw new Error(error?.message || '사찰 계정 정보를 수정하지 못했습니다.');
   }
 }
 

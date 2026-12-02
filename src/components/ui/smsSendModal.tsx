@@ -140,8 +140,7 @@ export const SmsSendModal = ({ isOpen, onClose, targets, onSend, isSending, onAl
     let text = message;
     const sample = targets[0];
     Object.keys(sample).forEach((key) => {
-      const regex = new RegExp(`{${key}}`, 'g');
-      text = text.replace(regex, String(sample[key as keyof Member] || ''));
+      text = text.split(`{${key}}`).join(String(sample[key as keyof Member] ?? ''));
     });
     return text;
   };

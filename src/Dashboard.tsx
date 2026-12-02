@@ -44,14 +44,31 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
   const [solapiBalance, setSolapiBalance] = useState<number | null>(null);
   const [isMasterAdminModalOpen, setIsMasterAdminModalOpen] = useState(false);
 
-  // 로그인 시 클라우드 설정 로드하여 로컬 설정과 병합
+  // totalPages가 줄어들어 현재 page가 범위를 초과하면 마지막 페이지로 보정
+  useEffect(() => {
+    if (totalPages > 0 && page > totalPages) {
+      setPage(totalPages);
+    }
+  }, [page, totalPages]);
+
+  // 로그인 시 클라우드 설정 로드하여 로컬 설정과 병합 (로컬 설정 우선 보존)
   useEffect(() => {
     if (!account?.uid || account.isLocalMode || account.isMasterAdmin) return;
-    loadCloudSettings(account.uid).then((cloudData) => {
-      if (cloudData?.settings) {
-        handleUpdateSettings({ ...settings, ...cloudData.settings });
-      }
+    let cancelled = false;
+    Promise.all([
+      window.api?.loadSettings?.().catch(() => null),
+      loadCloudSettings(account.uid),
+    ]).then(([localSaved, cloudData]) => {
+      if (cancelled || !cloudData?.settings) return;
+      handleUpdateSettings({
+        ...settings,
+        ...cloudData.settings,
+        ...(localSaved && typeof localSaved === 'object' ? localSaved : {}),
+      });
     });
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [account?.uid]);
 
@@ -281,7 +298,11 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
             locations={locations}
             account={account}
             onLogout={onLogout}
-            onOpenMasterAdmin={account?.isMasterAdmin ? () => setIsMasterAdminModalOpen(true) : undefined}
+            onOpenMasterAdmin={
+              account?.isMasterAdmin || account?.canCreateTemple
+                ? () => setIsMasterAdminModalOpen(true)
+                : undefined
+            }
           />
         </div>
 
@@ -380,6 +401,8 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
               itemsPerPage={limit}
               isLoading={isLoading}
               sortConfig={{ key: sortKey, direction: sortDir }}
+              searchQuery={searchQuery}
+              filterResetKey={`${activeLocation}|${activeFilter}|${searchQuery}`}
               onPageChange={(p) => { setPage(p); }}
               onItemsPerPageChange={(l) => { setLimit(l); setPage(1); }}
               onSortChange={(k, d) => {
@@ -390,6 +413,7 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
                   setSortKey(k);
                   setSortDir(d);
                 }
+                setPage(1);
               }}
               onSearchChange={(q) => { setSearchQuery(q); setPage(1); }}
               onDeleteMembers={handleDeleteMembers}
@@ -402,7 +426,8 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
 
       <div className="menu-font-scope" style={menuFontStyle}>
         <MasterAdminModal
-          isOpen={Boolean(account?.isMasterAdmin && isMasterAdminModalOpen)}
+          isOpen={Boolean((account?.isMasterAdmin || account?.canCreateTemple) && isMasterAdminModalOpen)}
+          allowGrantCreatePermission={Boolean(account?.isMasterAdmin)}
           onClose={() => setIsMasterAdminModalOpen(false)}
         />
         <ConfirmModal
@@ -420,7 +445,7 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
           isOpen={isSetupModalOpen}
           onClose={() => setIsSetupModalOpen(false)}
           settings={settings}
-          onSaveSettings={handleUpdateSettings}
+          onSaveSettings={handleSaveAndSyncSettings}
           onSuccess={() => {
             setModalState({
               isOpen: true,

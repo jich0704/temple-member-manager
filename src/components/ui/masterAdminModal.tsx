@@ -5,13 +5,15 @@ import { createTempleAccount } from '../../service/firebaseSyncService';
 interface Props {
   isOpen: boolean;
   onClose: () => void;
+  allowGrantCreatePermission?: boolean;
 }
 
-export const MasterAdminModal = ({ isOpen, onClose }: Props) => {
+export const MasterAdminModal = ({ isOpen, onClose, allowGrantCreatePermission = false }: Props) => {
   const [loginId, setLoginId] = useState('');
   const [templeName, setTempleName] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [canCreateTemple, setCanCreateTemple] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [message, setMessage] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
 
@@ -44,12 +46,14 @@ export const MasterAdminModal = ({ isOpen, onClose }: Props) => {
         loginId: normalizedId,
         templeName: templeName.trim(),
         password,
+        canCreateTemple: allowGrantCreatePermission ? canCreateTemple : false,
       });
       setMessage({ type: 'success', text: `${created.templeName} 계정을 만들었어요. (${created.loginId})` });
       setLoginId('');
       setTempleName('');
       setPassword('');
       setConfirmPassword('');
+      setCanCreateTemple(false);
     } catch (error) {
       setMessage({
         type: 'error',
@@ -138,6 +142,33 @@ export const MasterAdminModal = ({ isOpen, onClose }: Props) => {
               className="h-10 w-full rounded-xl border border-[#E5E8EB] bg-[#F9FAFB] px-3.5 text-sm text-[#191F28] placeholder-[#B0B8C1] outline-none transition-all focus:border-[#3182F6] focus:bg-white focus:ring-2 focus:ring-[#3182F6]/15"
             />
           </label>
+
+          {allowGrantCreatePermission && (
+            <div className="flex items-center justify-between rounded-xl border border-[#E5E8EB] bg-[#F9FAFB] px-3.5 py-2.5">
+              <div>
+                <p className="text-xs font-semibold text-[#191F28]">계정 생성 권한 부여</p>
+                <p className="mt-0.5 text-[11px] text-[#8B95A1]">
+                  이 계정이 다른 사찰 계정을 발급할 수 있어요
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={canCreateTemple}
+                disabled={isSubmitting}
+                onClick={() => setCanCreateTemple((prev) => !prev)}
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full p-0.5 transition-colors duration-200 ease-out focus:outline-none disabled:opacity-50 ${
+                  canCreateTemple ? 'bg-[#34C759]' : 'bg-[#D1D6DB]'
+                }`}
+              >
+                <span
+                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-[0_1px_2px_rgba(0,0,0,0.2)] transition-transform duration-200 ease-out ${
+                    canCreateTemple ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+          )}
 
           {message && (
             <div
