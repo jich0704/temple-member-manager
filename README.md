@@ -194,6 +194,40 @@ src/
 
 ---
 
+## Dropbox에서 자동 업데이트 배포하기
+
+Windows PC에서 배포판을 빌드하고 Dropbox에 파일을 올리면 됩니다. 설치된 앱은 Dropbox에서 새 버전을 확인하고, 설치 파일을 백그라운드에서 내려받아 SHA-512를 검증합니다. 사용자가 지금 재시작하거나 앱을 종료할 때 설치합니다.
+
+### 최초 설정
+
+빌드 PC의 프로젝트 폴더에 기존 Firebase 설정을 담은 `.env`를 준비합니다. 아래 Firebase 운영 인증 및 배포 가이드에서 설정 항목을 확인할 수 있습니다.
+
+1. Dropbox에 `dropbox-latest.json` 파일을 만들고 다운로드 가능한 **보기용 파일 공유 링크**를 복사합니다. 첫 배포 전에 파일을 아래 절차로 생성한 정상적인 업데이트 정보로 채웁니다.
+2. Windows PowerShell에서 공유 링크를 설정하고 로컬 빌드를 실행합니다. 설치 파일은 `release/dropbox/`에 생성됩니다.
+
+   ```powershell
+   $env:DROPBOX_UPDATE_MANIFEST_URL = '<dropbox-latest.json 공유 링크>'
+   npm run dist:dropbox
+   ```
+
+3. 아래 배포 절차에 따라 첫 설치 파일과 업데이트 정보를 Dropbox에 올립니다. 각 PC에서 첫 설치 파일을 한 번 직접 실행하면 이후 버전부터 앱이 Dropbox를 통해 자동 업데이트합니다.
+
+### 새 버전 배포
+
+1. 새 버전이라면 `npm version patch --no-git-tag-version`으로 버전을 올린 뒤 `npm run dist:dropbox`를 실행합니다. 새 PowerShell 세션에서는 최초 설정과 같은 공유 링크를 지정합니다.
+2. 설치 파일을 Dropbox에 올리고 다운로드 가능한 보기용 파일 공유 링크를 복사합니다.
+3. 설치 파일을 사용해 업데이트 정보를 생성합니다.
+
+   ```powershell
+   npm run dropbox:manifest -- "release/dropbox/신도관리시스템 Setup 1.0.2.exe" "<설치 파일의 Dropbox 공유 링크>"
+   ```
+
+4. 생성된 `release/dropbox/dropbox-latest.json`을 기존 Dropbox 파일에 덮어씁니다. 기존 공유 링크가 새 내용을 내려주는지 로그아웃 상태에서 확인합니다. 이 파일과 설치 파일의 편집 권한은 배포 담당자에게만 부여합니다.
+
+Dropbox용 설치 파일과 업데이트 정보는 배포 담당자가 업로드합니다. Windows PC에서 이전 버전을 실행해 다운로드 안내를 확인하고, 재시작 후 표시 버전이 올라갔는지 확인합니다.
+
+---
+
 # 원격 자동 업데이트 (Auto-Update) 배포 및 테스트 가이드
 
 사찰 PC에 매번 `.exe` 파일을 직접 전달하지 않아도, 개발자가 **GitHub Releases**에 새 버전만 올리면 사찰 PC가 앱을 켤 때 자동으로 새 버전을 감지하여 업데이트합니다.

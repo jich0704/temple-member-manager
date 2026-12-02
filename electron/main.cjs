@@ -1,7 +1,9 @@
 const { app, BrowserWindow, ipcMain, shell, screen, dialog } = require('electron');
+const fs = require('node:fs');
 const path = require('path');
 const Store = require('electron-store').default;
 const { autoUpdater } = require('electron-updater');
+const { DropboxUpdateProvider } = require('./services/dropboxUpdateProvider.cjs');
 
 const setupMemberService = require('./services/memberService.cjs');
 const setupSmsService = require('./services/smsService.cjs');
@@ -116,7 +118,33 @@ function saveWindowState(win) {
   });
 }
 
+async function checkForAppUpdates() {
+  const result = await autoUpdater.checkForUpdates();
+  // electron-updater emits its error event before rejecting the download.
+  result?.downloadPromise?.catch(() => {});
+  return result;
+}
+
 function setupAutoUpdater() {
+  if (!app.isPackaged || process.platform !== 'win32') return false;
+
+  try {
+    const configPath = path.join(process.resourcesPath, 'dropbox-update.json');
+    const { manifestUrl } = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    autoUpdater.setFeedURL({
+      provider: 'custom',
+      updateProvider: DropboxUpdateProvider,
+      manifestUrl,
+    });
+    autoUpdater.disableDifferentialDownload = true;
+    autoUpdater.disableWebInstaller = true;
+  } catch (error) {
+    if (error.code !== 'ENOENT') {
+      console.warn('[AutoUpdater] Dropbox 업데이트 설정 오류:', error.message);
+      return false;
+    }
+  }
+
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
 
@@ -146,13 +174,12 @@ function setupAutoUpdater() {
     console.warn('[AutoUpdater] 업데이트 확인 중 오류:', err?.message || err);
   });
 
-  if (app.isPackaged) {
-    setTimeout(() => {
-      autoUpdater.checkForUpdates().catch((err) => {
-        console.warn('[AutoUpdater] 초기 업데이트 체크 실패:', err?.message || err);
-      });
-    }, 3000);
-  }
+  setTimeout(() => {
+    checkForAppUpdates().catch((err) => {
+      console.warn('[AutoUpdater] 초기 업데이트 체크 실패:', err?.message || err);
+    });
+  }, 3000);
+  return true;
 }
 
 function createWindow() {
@@ -195,18 +222,21 @@ app.whenReady().then(() => {
   const { saveSmsHistory, getSendOutcome, getFailedTargetsFromError } = setupSmsService(ipcMain, settingsStore, app);
   setupAutoSmsService(ipcMain, store, settingsStore, app, saveSmsHistory, memberRepository, getSendOutcome, getFailedTargetsFromError);
   setupMdbService(ipcMain, memberRepository, settingsStore, app);
-  setupAutoUpdater();
+  const updatesConfigured = setupAutoUpdater();
 
   ipcMain.handle('get-app-version', () => {
     return app.getVersion();
   });
 
   ipcMain.handle('check-for-updates', async () => {
-    if (!app.isPackaged) {
+    if (!app.isPackaged || process.platform !== 'win32') {
       return { ok: false, message: '자동 업데이트 확인은 설치된 배포판(.exe)에서 동작합니다.' };
     }
+    if (!updatesConfigured) {
+      return { ok: false, message: 'Dropbox 자동 업데이트 설정을 확인할 수 없습니다.' };
+    }
     try {
-      const res = await autoUpdater.checkForUpdates();
+      const res = await checkForAppUpdates();
       return { ok: true, version: res?.updateInfo?.version || app.getVersion() };
     } catch (error) {
       return { ok: false, message: error?.message || '업데이트 확인 실패' };
