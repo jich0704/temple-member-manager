@@ -35,6 +35,15 @@ export const MasterAdminPage = ({ account, onLogout }: Props) => {
   const [confirmTarget, setConfirmTarget] = useState<ManagedTempleAccount | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [versionFilter, setVersionFilter] = useState<string | null>(null);
+  const [showAllVersions, setShowAllVersions] = useState(false);
+  const [currentAppVersion, setCurrentAppVersion] = useState<string>('');
+  const [dropboxRelease, setDropboxRelease] = useState<{
+    configured: boolean;
+    version?: string;
+    size?: number | null;
+    error?: string;
+  } | null>(null);
 
   // 계정 수정 모달 상태
   const [editTarget, setEditTarget] = useState<ManagedTempleAccount | null>(null);
@@ -67,7 +76,18 @@ export const MasterAdminPage = ({ account, onLogout }: Props) => {
 
   useEffect(() => {
     loadAccounts();
+    window.api?.getAppVersion?.().then((v) => setCurrentAppVersion(v || '')).catch(() => {});
+    window.api?.getDropboxReleaseInfo?.().then((info) => setDropboxRelease(info)).catch(() => {});
   }, [loadAccounts]);
+
+  const versionSummary = useMemo(() => {
+    const map = new Map<string, number>();
+    accounts.forEach((item) => {
+      const label = item.appVersion ? `v${item.appVersion}` : '미접속';
+      map.set(label, (map.get(label) || 0) + 1);
+    });
+    return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
+  }, [accounts]);
 
   const stats = useMemo(() => {
     const total = accounts.length;
@@ -77,8 +97,12 @@ export const MasterAdminPage = ({ account, onLogout }: Props) => {
 
   const filteredAccounts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return accounts;
     return accounts.filter((item) => {
+      if (versionFilter) {
+        const verLabel = item.appVersion ? `v${item.appVersion}` : '미접속';
+        if (verLabel !== versionFilter) return false;
+      }
+      if (!q) return true;
       const target = [
         item.templeName,
         item.loginId,
@@ -89,7 +113,7 @@ export const MasterAdminPage = ({ account, onLogout }: Props) => {
         .toLowerCase();
       return target.includes(q);
     });
-  }, [accounts, searchQuery]);
+  }, [accounts, searchQuery, versionFilter]);
 
   const issuerAccounts = useMemo(
     () => filteredAccounts.filter((item) => item.canCreateTemple),
@@ -248,9 +272,18 @@ export const MasterAdminPage = ({ account, onLogout }: Props) => {
                       {item.loginId || '-'}
                     </td>
                     <td className="whitespace-nowrap px-4 py-3.5">
-                      <span className="rounded-md bg-[#F2F4F6] px-1.5 py-0.5 text-xs font-semibold text-[#191F28]">
-                        {item.appVersion ? `v${item.appVersion}` : '-'}
-                      </span>
+                      <div className="inline-flex items-center gap-1.5">
+                        <span className="rounded-md bg-[#F2F4F6] px-1.5 py-0.5 text-xs font-semibold text-[#191F28]">
+                          {item.appVersion ? `v${item.appVersion}` : '-'}
+                        </span>
+                        {dropboxRelease?.version &&
+                          item.appVersion &&
+                          item.appVersion !== dropboxRelease.version && (
+                            <span className="rounded-md bg-[#FFF4E5] px-1.5 py-0.5 text-[11px] font-bold text-[#B54708]">
+                              구버전
+                            </span>
+                          )}
+                      </div>
                     </td>
                     <td className="whitespace-nowrap px-4 py-3.5 tabular-nums font-medium text-[#191F28]">
                       {item.solapiBalance != null
@@ -390,6 +423,98 @@ export const MasterAdminPage = ({ account, onLogout }: Props) => {
               <span className="ml-0.5 text-xs font-medium text-[#8B95A1]">곳</span>
             </p>
           </div>
+        </section>
+
+        {/* 배포 버전 현황 카드 */}
+        <section className="rounded-2xl bg-white px-5 py-4 shadow-[0_1px_4px_rgba(0,0,0,0.03)]">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-4 text-[13px]">
+              <span className="whitespace-nowrap font-bold text-[#191F28]">배포 버전 현황</span>
+              <span className="whitespace-nowrap text-[#333D4B]">
+                현재 앱:{' '}
+                <strong className="font-semibold text-[#191F28]">
+                  {currentAppVersion ? `v${currentAppVersion}` : '웹/개발'}
+                </strong>
+              </span>
+              <span className="whitespace-nowrap text-[#333D4B]">
+                Dropbox 최신:{' '}
+                <strong className="font-semibold text-[#3182F6]">
+                  {dropboxRelease?.version
+                    ? `v${dropboxRelease.version}${
+                        dropboxRelease.size
+                          ? ` (${(dropboxRelease.size / (1024 * 1024)).toFixed(1)}MB)`
+                          : ''
+                      }`
+                    : dropboxRelease?.error
+                    ? dropboxRelease.error
+                    : '미설정'}
+                </strong>
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {versionSummary.slice(0, 3).map(([ver, count]) => {
+                const isSelected = versionFilter === ver;
+                return (
+                  <button
+                    key={ver}
+                    type="button"
+                    onClick={() => setVersionFilter((prev) => (prev === ver ? null : ver))}
+                    className={`whitespace-nowrap rounded-md px-2 py-0.5 text-xs font-semibold transition-colors ${
+                      isSelected
+                        ? 'bg-[#3182F6] text-white'
+                        : 'bg-[#F2F4F6] text-[#191F28] hover:bg-[#E5E8EB]'
+                    }`}
+                  >
+                    {ver} · {count}곳
+                  </button>
+                );
+              })}
+              {versionSummary.length > 3 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllVersions((prev) => !prev)}
+                  className="whitespace-nowrap rounded-md bg-[#E8F3FF] px-2 py-0.5 text-xs font-semibold text-[#3182F6] transition-colors hover:bg-[#D6E8FF]"
+                >
+                  {showAllVersions ? '접기' : `+${versionSummary.length - 3}개 더보기`}
+                </button>
+              )}
+              {versionFilter && (
+                <button
+                  type="button"
+                  onClick={() => setVersionFilter(null)}
+                  className="whitespace-nowrap rounded-md px-1.5 py-0.5 text-xs font-semibold text-[#333D4B] hover:bg-[#F2F4F6]"
+                >
+                  초기화
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* 버전이 4개 이상일 때 펼침 그리드 */}
+          {showAllVersions && versionSummary.length > 3 && (
+            <div className="mt-3 grid grid-cols-3 gap-2 border-t border-[#F2F4F6] pt-3 sm:grid-cols-5 md:grid-cols-6">
+              {versionSummary.map(([ver, count]) => {
+                const isSelected = versionFilter === ver;
+                return (
+                  <button
+                    key={ver}
+                    type="button"
+                    onClick={() => setVersionFilter((prev) => (prev === ver ? null : ver))}
+                    className={`flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                      isSelected
+                        ? 'bg-[#3182F6] text-white'
+                        : 'bg-[#F9FAFB] text-[#191F28] ring-1 ring-[#E5E8EB] hover:bg-[#F2F4F6]'
+                    }`}
+                  >
+                    <span className="truncate">{ver}</span>
+                    <span className={isSelected ? 'text-white/90' : 'text-[#333D4B]'}>
+                      {count}곳
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </section>
 
         {/* 검색 바 */}

@@ -228,6 +228,39 @@ app.whenReady().then(() => {
     return app.getVersion();
   });
 
+  ipcMain.handle('get-dropbox-release-info', async () => {
+    let manifestUrl = (process.env.DROPBOX_UPDATE_MANIFEST_URL || '').trim();
+    if (!manifestUrl && app.isPackaged) {
+      try {
+        const configPath = path.join(process.resourcesPath, 'dropbox-update.json');
+        const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+        manifestUrl = String(parsed?.manifestUrl || '').trim();
+      } catch {
+        // ignore missing config
+      }
+    }
+    if (!manifestUrl) {
+      return { configured: false };
+    }
+    try {
+      const { dropboxDownloadUrl } = require('./services/dropboxUpdateProvider.cjs');
+      const downloadUrl = dropboxDownloadUrl(manifestUrl, '.json').href;
+      const res = await fetch(downloadUrl, { cache: 'no-store' });
+      if (!res.ok) {
+        return { configured: true, error: `조회 실패 (HTTP ${res.status})` };
+      }
+      const data = await res.json();
+      return {
+        configured: true,
+        version: typeof data?.version === 'string' ? data.version : '',
+        size: typeof data?.size === 'number' ? data.size : null,
+        installerUrl: typeof data?.installerUrl === 'string' ? data.installerUrl : '',
+      };
+    } catch (error) {
+      return { configured: true, error: error?.message || 'Dropbox 버전 정보를 불러오지 못했습니다.' };
+    }
+  });
+
   ipcMain.handle('check-for-updates', async () => {
     if (!app.isPackaged || process.platform !== 'win32') {
       return { ok: false, message: '자동 업데이트 확인은 설치된 배포판(.exe)에서 동작합니다.' };

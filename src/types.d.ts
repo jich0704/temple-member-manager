@@ -91,6 +91,13 @@ declare global {
       clearMdbData: () => Promise<{ ok: boolean; error?: string }>;
       activateExcelSource: () => Promise<{ ok: boolean; error?: string }>;
       getAppVersion: () => Promise<string>;
+      getDropboxReleaseInfo?: () => Promise<{
+        configured: boolean;
+        version?: string;
+        size?: number | null;
+        installerUrl?: string;
+        error?: string;
+      }>;
       checkForUpdates: () => Promise<{ ok: boolean; version?: string; message?: string }>;
     };
   }

@@ -31,6 +31,7 @@ contextBridge.exposeInMainWorld('api', {
   getMdbSyncLogs: (options) => ipcRenderer.invoke('get-mdb-sync-logs', options),
   clearMdbSyncLogs: () => ipcRenderer.invoke('clear-mdb-sync-logs'),
   getAppVersion: () => ipcRenderer.invoke('get-app-version'),
+  getDropboxReleaseInfo: () => ipcRenderer.invoke('get-dropbox-release-info'),
   checkForUpdates: () => ipcRenderer.invoke('check-for-updates'),
 });
 
