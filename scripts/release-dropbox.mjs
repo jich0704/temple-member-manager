@@ -1,0 +1,297 @@
+import { spawnSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline/promises';
+import { stdin as input, stdout as output } from 'node:process';
+import { createRequire } from 'node:module';
+import {
+  computeFileHashAndSize,
+  downloadSmallJson,
+  ensureFolderExists,
+  getOrCreatePublicViewLink,
+  joinDropboxPath,
+  loadDropboxConfig,
+  pathExists,
+  refreshAccessToken,
+  saveDropboxConfig,
+  uploadLargeFile,
+  uploadSmallFile,
+  verifyPublicManifest,
+} from './dropbox-api.mjs';
+
+const require = createRequire(import.meta.url);
+const { dropboxDownloadUrl } = require('../electron/services/dropboxUpdateProvider.cjs');
+
+function readPackageJson() {
+  return JSON.parse(readFileSync(path.resolve('package.json'), 'utf8'));
+}
+
+function runNpm(args, extraEnv = {}) {
+  const isWin = process.platform === 'win32';
+  const result = isWin
+    ? spawnSync('cmd.exe', ['/d', '/s', '/c', 'npm.cmd', ...args], {
+        stdio: 'inherit',
+        env: { ...process.env, ...extraEnv },
+      })
+    : spawnSync('npm', args, {
+        stdio: 'inherit',
+        env: { ...process.env, ...extraEnv },
+      });
+  if (result.status !== 0) {
+    throw new Error(`명령 실행 실패: npm ${args.join(' ')} (exit ${result.status})`);
+  }
+}
+
+function parseFlags(argv) {
+  const args = new Set(argv);
+  const bump = args.has('--major')
+    ? 'major'
+    : args.has('--minor')
+    ? 'minor'
+    : args.has('--patch')
+    ? 'patch'
+    : null;
+  const platform = args.has('--win')
+    ? 'win'
+    : args.has('--mac')
+    ? 'mac'
+    : null;
+  return {
+    bump,
+    platform,
+    skipBuild: args.has('--skip-build'),
+  };
+}
+
+async function resolvePlatform(flagPlatform) {
+  if (flagPlatform) return flagPlatform;
+
+  const defaultPlatform = process.platform === 'darwin' ? 'mac' : 'win';
+  if (!input.isTTY) return defaultPlatform;
+
+  const rl = readline.createInterface({ input, output });
+  try {
+    console.log('');
+    console.log('배포할 운영체제를 선택하세요:');
+    console.log('  1) Windows (.exe)');
+    console.log('  2) macOS (.dmg / .zip)');
+    const defaultNum = defaultPlatform === 'mac' ? '2' : '1';
+    const answer = (await rl.question(`선택 [${defaultNum}]: `)).trim();
+    if (answer === '2' || answer.toLowerCase() === 'mac') return 'mac';
+    if (answer === '1' || answer.toLowerCase() === 'win') return 'win';
+    return defaultPlatform;
+  } finally {
+    rl.close();
+  }
+}
+
+function findNewestArtifact(dir, version, ext) {
+  if (!existsSync(dir)) return null;
+  const candidates = readdirSync(dir)
+    .filter((name) => name.toLowerCase().endsWith(ext) && name.includes(version) && !name.startsWith('__uninstaller'))
+    .map((name) => {
+      const fullPath = path.join(dir, name);
+      return { name, fullPath, mtimeMs: statSync(fullPath).mtimeMs };
+    })
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return candidates[0] || null;
+}
+
+async function uploadWithProgress(accessToken, localPath, dropboxPath, label) {
+  console.log(`      ${label} 업로드 중 → Dropbox:${dropboxPath}`);
+  let lastPercent = -1;
+  await uploadLargeFile(accessToken, localPath, dropboxPath, (uploaded, total) => {
+    const percent = Math.floor((uploaded / total) * 100);
+    if (percent >= lastPercent + 5 || percent === 100) {
+      lastPercent = percent;
+      const mbDone = (uploaded / (1024 * 1024)).toFixed(1);
+      const mbTotal = (total / (1024 * 1024)).toFixed(1);
+      process.stdout.write(`\r      업로드 진행률: ${percent}% (${mbDone} / ${mbTotal} MB)   `);
+    }
+  });
+  console.log(`\n      [OK] ${label} 업로드 완료`);
+}
+
+async function main() {
+  const flags = parseFlags(process.argv.slice(2));
+  const platform = await resolvePlatform(flags.platform);
+  const { bump, skipBuild } = flags;
+
+  if (!skipBuild) {
+    if (platform === 'mac' && process.platform !== 'darwin') {
+      throw new Error(
+        'macOS 설치 파일(.dmg/.zip) 빌드는 Mac(macOS)에서만 실행할 수 있습니다.\n' +
+          'Mac에서 "npm run dropbox:release:mac"을 실행하거나, 이미 빌드된 macOS 파일을 release/dropbox/에 넣고 "--skip-build" 옵션으로 업로드하세요.',
+      );
+    }
+    if (platform === 'win' && process.platform !== 'win32') {
+      throw new Error(
+        'Windows 설치 파일(.exe + MdbReader.exe) 빌드는 Windows PC에서만 실행할 수 있습니다.\n' +
+          'Windows에서 "npm.cmd run dropbox:release:win"을 실행하거나, 이미 빌드된 .exe 파일을 release/dropbox/에 넣고 "--skip-build" 옵션으로 업로드하세요.',
+      );
+    }
+  }
+
+  const config = loadDropboxConfig();
+  if (!config.appKey || !config.refreshToken) {
+    throw new Error(
+      'Dropbox 자동 배포 설정(.env.dropbox.local)이 없습니다.\n먼저 최초 1회 설정을 실행하세요: npm.cmd run dropbox:setup',
+    );
+  }
+
+  const platformLabel = platform === 'mac' ? 'macOS' : 'Windows';
+  console.log(`\n=== Dropbox 원클릭 배포 시작 (${platformLabel}) ===`);
+
+  // 1. 액세스 토큰 갱신 및 고정 매니페스트 링크 확인
+  console.log('[1/6] Dropbox API 인증 및 고정 매니페스트 링크 확인 중...');
+  const accessToken = await refreshAccessToken(config);
+  await ensureFolderExists(accessToken, config.folder);
+
+  const manifestDropboxPath = joinDropboxPath(config.folder, 'dropbox-latest.json');
+  if (!(await pathExists(accessToken, manifestDropboxPath))) {
+    await uploadSmallFile(accessToken, manifestDropboxPath, '{}\n');
+  }
+  const manifestUrl = await getOrCreatePublicViewLink(accessToken, manifestDropboxPath);
+  if (!process.env.CI && manifestUrl !== config.manifestUrl) {
+    saveDropboxConfig({ ...config, manifestUrl });
+  }
+  console.log(`      고정 링크: ${manifestUrl}`);
+
+  // 2. 버전 올리기 (옵션)
+  if (bump) {
+    console.log(`[2/6] 버전 올리는 중 (${bump})...`);
+    runNpm(['version', bump, '--no-git-tag-version']);
+  } else {
+    console.log('[2/6] 현재 package.json 버전 그대로 사용합니다.');
+  }
+
+  const pkg = readPackageJson();
+  const version = pkg.version;
+  const productName = pkg.build?.productName || '신도관리시스템';
+  const releaseDir = path.resolve('release', 'dropbox');
+
+  // 3. OS별 빌드 실행
+  if (!skipBuild) {
+    const buildScript = platform === 'mac' ? 'dist:dropbox:mac' : 'dist:dropbox:win';
+    console.log(`[3/6] ${platformLabel} v${version} 설치 파일 빌드 중 (npm run ${buildScript})...`);
+    runNpm(['run', buildScript], {
+      DROPBOX_UPDATE_MANIFEST_URL: manifestUrl,
+    });
+  } else {
+    console.log('[3/6] --skip-build 옵션으로 빌드를 건너뜁니다.');
+  }
+
+  // 기존 매니페스트를 읽어 다른 OS 배포 정보(win ↔ mac)를 유지하면서 병합
+  const existingManifest = await downloadSmallJson(accessToken, manifestDropboxPath);
+  const manifestLocalPath = path.join(releaseDir, 'dropbox-latest.json');
+  let nextManifest;
+  let verifySize = null;
+  let uploadedSummary = '';
+
+  if (platform === 'win') {
+    const installerFileName = `${productName} Setup ${version}.exe`;
+    const installerLocalPath = path.join(releaseDir, installerFileName);
+    if (!existsSync(installerLocalPath)) {
+      throw new Error(`Windows 설치 파일을 찾을 수 없습니다: ${installerLocalPath}`);
+    }
+
+    // 4. Windows .exe 분할 업로드
+    const exeDropboxPath = joinDropboxPath(config.folder, installerFileName);
+    console.log(`[4/6] Windows 설치 파일 업로드 중...`);
+    await uploadWithProgress(accessToken, installerLocalPath, exeDropboxPath, installerFileName);
+
+    // 5. 공유 링크 생성 & 매니페스트 병합 덮어쓰기
+    console.log('[5/6] Windows 공유 링크 생성 및 dropbox-latest.json 병합 덮어쓰기 중...');
+    const rawExeLink = await getOrCreatePublicViewLink(accessToken, exeDropboxPath);
+    const installerUrl = dropboxDownloadUrl(rawExeLink, '.exe').href;
+    const { sha512, size } = await computeFileHashAndSize(installerLocalPath);
+
+    nextManifest = {
+      ...existingManifest,
+      version,
+      installerUrl,
+      sha512,
+      size,
+      win: {
+        version,
+        installerUrl,
+        sha512,
+        size,
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    verifySize = size;
+    uploadedSummary = `${installerLocalPath} (${(size / (1024 * 1024)).toFixed(2)}MB)`;
+  } else {
+    const dmgArtifact = findNewestArtifact(releaseDir, version, '.dmg');
+    const zipArtifact = findNewestArtifact(releaseDir, version, '.zip');
+    if (!dmgArtifact && !zipArtifact) {
+      throw new Error(`release/dropbox/ 폴더에서 v${version} macOS 설치 파일(.dmg 또는 .zip)을 찾을 수 없습니다.`);
+    }
+
+    // 4. macOS .dmg / .zip 분할 업로드
+    console.log('[4/6] macOS 설치 파일 업로드 중...');
+    let dmgUrl = '';
+    let zipUrl = '';
+
+    if (dmgArtifact) {
+      const dmgDropboxPath = joinDropboxPath(config.folder, dmgArtifact.name);
+      await uploadWithProgress(accessToken, dmgArtifact.fullPath, dmgDropboxPath, dmgArtifact.name);
+      const rawDmgLink = await getOrCreatePublicViewLink(accessToken, dmgDropboxPath);
+      dmgUrl = dropboxDownloadUrl(rawDmgLink, '.dmg').href;
+    }
+    if (zipArtifact) {
+      const zipDropboxPath = joinDropboxPath(config.folder, zipArtifact.name);
+      await uploadWithProgress(accessToken, zipArtifact.fullPath, zipDropboxPath, zipArtifact.name);
+      const rawZipLink = await getOrCreatePublicViewLink(accessToken, zipDropboxPath);
+      zipUrl = dropboxDownloadUrl(rawZipLink, '.zip').href;
+    }
+
+    // 5. 해시 계산 & 매니페스트 병합 덮어쓰기 (기존 Windows 배포 정보 보존)
+    console.log('[5/6] macOS 공유 링크 반영 및 dropbox-latest.json 병합 덮어쓰기 중...');
+    const primaryArtifact = zipArtifact || dmgArtifact;
+    const { sha512, size } = await computeFileHashAndSize(primaryArtifact.fullPath);
+
+    nextManifest = {
+      ...existingManifest,
+      version: existingManifest.win?.version || existingManifest.version || version,
+      mac: {
+        version,
+        dmgUrl: dmgUrl || undefined,
+        zipUrl: zipUrl || undefined,
+        sha512,
+        size,
+        arch: process.arch,
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    verifySize = size;
+    uploadedSummary = [dmgArtifact?.name, zipArtifact?.name].filter(Boolean).join(', ');
+  }
+
+  const manifestJson = JSON.stringify(nextManifest, null, 2) + '\n';
+  writeFileSync(manifestLocalPath, manifestJson, 'utf8');
+  await uploadSmallFile(accessToken, manifestDropboxPath, manifestJson);
+  console.log(`      [OK] dropbox-latest.json 덮어쓰기 완료 (${platformLabel} v${version})`);
+
+  // 6. 외부(비로그인) 다운로드 최종 검증
+  console.log('[6/6] 외부(비로그인) 다운로드 최종 검증 중...');
+  await verifyPublicManifest(manifestUrl, version, verifySize, platform);
+
+  console.log('');
+  console.log('======================================================');
+  console.log(`  Dropbox ${platformLabel} v${version} 원클릭 배포 및 검증 완료!`);
+  console.log('======================================================');
+  console.log(`배포 파일: ${uploadedSummary}`);
+  console.log(`고정 링크: ${manifestUrl}`);
+  if (platform === 'win') {
+    console.log('Windows 사찰 PC에서 앱을 실행하면 백그라운드 자동 다운로드 후 재시작 팝업이 뜹니다.\n');
+  } else {
+    console.log('macOS 사찰 PC에서 앱을 실행하면 새 버전(.dmg) 원클릭 다운로드 안내 팝업이 뜹니다.\n');
+  }
+}
+
+main().catch((err) => {
+  console.error('\n[배포 실패]', err?.message || err);
+  process.exitCode = 1;
+});

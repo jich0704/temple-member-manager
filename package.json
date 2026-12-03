@@ -2,7 +2,7 @@
   "name": "temple-member-manager",
   "main": "electron/main.cjs",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.0.2",
   "type": "module",
   "scripts": {
     "dev": "concurrently \"npm run dev:vite\" \"npm run dev:electron\"",
@@ -12,7 +12,17 @@
     "prebuild": "taskkill /IM \"Temple Member Manager.exe\" /F || echo 'No running process' && rd /s /q release || echo 'No release folder'",
     "build": "vite build",
     "dropbox:manifest": "node scripts/create-dropbox-update-manifest.cjs",
-    "dist:dropbox": "npm run build:mdb-reader && vite build && electron-builder --config scripts/electron-builder-dropbox.cjs --win --x64 --ia32 --publish never",
+    "dropbox:setup": "node scripts/setup-dropbox-release.mjs",
+    "dropbox:release": "node scripts/release-dropbox.mjs",
+    "dropbox:release:win": "node scripts/release-dropbox.mjs --win",
+    "dropbox:release:win:patch": "node scripts/release-dropbox.mjs --win --patch",
+    "dropbox:release:mac": "node scripts/release-dropbox.mjs --mac",
+    "dropbox:release:mac:patch": "node scripts/release-dropbox.mjs --mac --patch",
+    "dropbox:release:patch": "node scripts/release-dropbox.mjs --patch",
+    "dropbox:release:skip-build": "node scripts/release-dropbox.mjs --skip-build",
+    "dist:dropbox": "npm run dist:dropbox:win",
+    "dist:dropbox:win": "npm run build:mdb-reader && vite build && electron-builder --config scripts/electron-builder-dropbox.cjs --win --x64 --ia32 --publish never",
+    "dist:dropbox:mac": "vite build && electron-builder --config scripts/electron-builder-dropbox.cjs --mac --publish never",
     "dist": "npm run build:mdb-reader && npm run prebuild && npm run build && electron-builder --win --x64 --ia32",
     "dist:publish": "npm run build:mdb-reader && npm run prebuild && npm run build && electron-builder --win --x64 --ia32 --publish always",
     "release": "npm version patch && git push --follow-tags",
@@ -38,6 +48,7 @@
     ],
     "asar": false,
     "win": {
+      "icon": "public/icon.ico",
       "target": [
         {
           "target": "nsis",
@@ -53,6 +64,15 @@
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true
+    },
+    "mac": {
+      "icon": "public/icon-mac.png",
+      "category": "public.app-category.productivity",
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "identity": null
     },
     "publish": [
       {
