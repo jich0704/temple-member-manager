@@ -147,6 +147,134 @@ export async function pathExists(accessToken, dropboxPath) {
   return res.ok;
 }
 
+export async function listFolderEntries(accessToken, folderPath) {
+  const normalized = normalizeDropboxFolder(folderPath);
+  const entries = [];
+
+  let res = await dropboxRpc(accessToken, 'files/list_folder', {
+    path: normalized,
+    recursive: false,
+    include_deleted: false,
+  });
+  if (!res.ok) {
+    throw new Error(`Dropbox 폴더 목록 조회 실패 (${normalized || '/'}): ${res.json?.error_summary || res.text || `HTTP ${res.status}`}`);
+  }
+  entries.push(...(res.json?.entries || []));
+
+  while (res.json?.has_more && res.json?.cursor) {
+    res = await dropboxRpc(accessToken, 'files/list_folder/continue', {
+      cursor: res.json.cursor,
+    });
+    if (!res.ok) {
+      throw new Error(`Dropbox 폴더 추가 목록 조회 실패: ${res.json?.error_summary || res.text || `HTTP ${res.status}`}`);
+    }
+    entries.push(...(res.json?.entries || []));
+  }
+
+  return entries.filter((entry) => entry?.['.tag'] === 'file');
+}
+
+export async function deletePath(accessToken, dropboxPath) {
+  const res = await dropboxRpc(accessToken, 'files/delete_v2', { path: dropboxPath });
+  if (!res.ok) {
+    const summary = res.json?.error_summary || '';
+    if (summary.includes('path_lookup/not_found')) {
+      return { deleted: false, alreadyMissing: true };
+    }
+    throw new Error(`Dropbox 파일 삭제 실패 (${dropboxPath}): ${summary || res.text || `HTTP ${res.status}`}`);
+  }
+  return { deleted: true, metadata: res.json?.metadata || null };
+}
+
+export function extractReleaseInfo(fileName) {
+  const name = String(fileName || '').trim();
+  const lower = name.toLowerCase();
+  if (!name || lower === 'dropbox-latest.json') return null;
+
+  let platform = null;
+  if (lower.endsWith('.exe')) {
+    platform = 'win';
+  } else if (lower.endsWith('.dmg') || lower.endsWith('.zip')) {
+    platform = 'mac';
+  } else {
+    return null;
+  }
+
+  const match = name.match(/(?:^|[\s_-])v?(\d+\.\d+\.\d+)(?=$|[\s_.-])/i);
+  if (!match) return null;
+  return { platform, version: match[1] };
+}
+
+export function compareSemverDesc(a, b) {
+  const pa = String(a || '').split('.').map((n) => Number.parseInt(n, 10) || 0);
+  const pb = String(b || '').split('.').map((n) => Number.parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (pb[i] || 0) - (pa[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+export function selectOldReleaseFilesToDelete(
+  entries,
+  { platform, keepVersions = 2, protectedVersions = [], protectedNames = [] } = {},
+) {
+  const keepCount = Number.isFinite(keepVersions) ? Math.max(0, Math.floor(keepVersions)) : 2;
+  if (keepCount <= 0) {
+    return { keptVersions: [], deletedVersions: [], filesToDelete: [] };
+  }
+
+  const protectedNameSet = new Set(
+    ['dropbox-latest.json', ...protectedNames].filter(Boolean).map((n) => String(n).toLowerCase()),
+  );
+
+  const matched = [];
+  for (const entry of entries || []) {
+    if (!entry?.name) continue;
+    const info = extractReleaseInfo(entry.name);
+    if (!info) continue;
+    if (platform && info.platform !== platform) continue;
+    matched.push({ entry, ...info });
+  }
+
+  const uniqueVersions = [...new Set(matched.map((item) => item.version))].sort(compareSemverDesc);
+  const keepSet = new Set(uniqueVersions.slice(0, keepCount));
+  for (const ver of protectedVersions) {
+    if (ver) keepSet.add(String(ver));
+  }
+
+  const filesToDelete = matched
+    .filter((item) => !keepSet.has(item.version) && !protectedNameSet.has(item.entry.name.toLowerCase()))
+    .map((item) => item.entry);
+
+  const keptVersions = uniqueVersions.filter((ver) => keepSet.has(ver));
+  const deletedVersions = uniqueVersions.filter((ver) => !keepSet.has(ver));
+  return { keptVersions, deletedVersions, filesToDelete };
+}
+
+export async function pruneOldReleases(accessToken, folderPath, options = {}) {
+  const entries = await listFolderEntries(accessToken, folderPath);
+  const { keptVersions, deletedVersions, filesToDelete } = selectOldReleaseFilesToDelete(entries, options);
+
+  const deletedFiles = [];
+  const failedFiles = [];
+  let freedBytes = 0;
+
+  for (const file of filesToDelete) {
+    const targetPath = file.path_lower || file.path_display || joinDropboxPath(folderPath, file.name);
+    try {
+      await deletePath(accessToken, targetPath);
+      deletedFiles.push({ name: file.name, path: file.path_display || targetPath, size: file.size || 0 });
+      freedBytes += file.size || 0;
+    } catch (err) {
+      failedFiles.push({ name: file.name, path: file.path_display || targetPath, error: err?.message || String(err) });
+    }
+  }
+
+  return { keptVersions, deletedVersions, deletedFiles, failedFiles, freedBytes };
+}
+
 export async function downloadSmallJson(accessToken, dropboxPath) {
   const res = await fetch('https://content.dropboxapi.com/2/files/download', {
     method: 'POST',

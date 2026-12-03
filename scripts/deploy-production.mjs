@@ -1,31 +1,110 @@
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 
-function run(cmd, args, { capture = false, allowFail = false } = {}) {
+function run(cmd, args, { capture = false, allowFail = false, cwd } = {}) {
   const result = spawnSync(cmd, args, {
     stdio: capture ? 'pipe' : 'inherit',
     encoding: 'utf8',
+    cwd,
   });
   if (result.status !== 0 && !allowFail) {
     const detail = capture ? (result.stderr || result.stdout || '').trim() : '';
     throw new Error(`명령 실행 실패: ${cmd} ${args.join(' ')}${detail ? `\n${detail}` : ''}`);
   }
-  return capture ? { ok: result.status === 0, stdout: (result.stdout || '').trim(), stderr: (result.stderr || '').trim() } : { ok: result.status === 0 };
+  return capture
+    ? { ok: result.status === 0, stdout: (result.stdout || '').trim(), stderr: (result.stderr || '').trim() }
+    : { ok: result.status === 0 };
 }
 
-function runNpm(args) {
+function runNpm(args, options = {}) {
   if (process.platform === 'win32') {
-    run('cmd.exe', ['/d', '/s', '/c', 'npm.cmd', ...args]);
+    run('cmd.exe', ['/d', '/s', '/c', 'npm.cmd', ...args], options);
   } else {
-    run('npm', args);
+    run('npm', args, options);
+  }
+}
+
+function runNpx(args, options = {}) {
+  if (process.platform === 'win32') {
+    run('cmd.exe', ['/d', '/s', '/c', 'npx.cmd', ...args], options);
+  } else {
+    run('npx', args, options);
   }
 }
 
 function readVersion() {
   return JSON.parse(readFileSync(path.resolve('package.json'), 'utf8')).version;
+}
+
+function readEnvValue(filePath, key) {
+  if (!existsSync(filePath)) return '';
+  const lines = readFileSync(filePath, 'utf8').split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    if (trimmed.slice(0, eq).trim() !== key) continue;
+    let value = trimmed.slice(eq + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    return value;
+  }
+  return '';
+}
+
+function resolveFirebaseProjectId() {
+  const envProject = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
+  if (envProject) return envProject;
+
+  const firebasercPath = path.resolve('.firebaserc');
+  if (existsSync(firebasercPath)) {
+    try {
+      const rc = JSON.parse(readFileSync(firebasercPath, 'utf8'));
+      const def = rc?.projects?.default;
+      if (typeof def === 'string' && def.trim()) return def.trim();
+    } catch {
+      // ignore invalid .firebaserc and fall back to env files
+    }
+  }
+
+  for (const envName of ['.env', '.env.development']) {
+    const projectId = readEnvValue(path.resolve(envName), 'VITE_FIREBASE_PROJECT_ID');
+    if (projectId) return projectId;
+  }
+  return '';
+}
+
+function deployFirebaseBackend(projectId) {
+  if (!projectId) {
+    throw new Error(
+      'Firebase 프로젝트 ID를 찾을 수 없습니다. .firebaserc 또는 .env(.env.development)에 VITE_FIREBASE_PROJECT_ID를 설정하세요.',
+    );
+  }
+
+  const functionsDir = path.resolve('functions');
+  const functionsNodeModules = path.join(functionsDir, 'node_modules');
+  if (existsSync(path.join(functionsDir, 'package.json')) && !existsSync(functionsNodeModules)) {
+    console.log('      functions/node_modules 가 없어 의존성을 먼저 설치합니다...');
+    const hasLock = existsSync(path.join(functionsDir, 'package-lock.json'));
+    runNpm([hasLock ? 'ci' : 'install'], { cwd: functionsDir });
+  }
+
+  console.log(`      대상 Firebase 프로젝트: ${projectId}`);
+  console.log('      배포 항목: firestore:rules, functions (Cloud Functions)');
+  try {
+    runNpx(['firebase-tools', 'deploy', '--only', 'firestore:rules,functions', '--project', projectId]);
+  } catch (err) {
+    throw new Error(
+      `Firebase 규칙/Functions 배포 실패: ${err?.message || err}\n` +
+        '먼저 "npx.cmd firebase-tools login" 으로 로그인되어 있는지 확인하세요. ' +
+        '(앱만 배포하려면 "--skip-firebase" 옵션을 사용하세요.)',
+    );
+  }
 }
 
 function previewNextVersion(current, bump) {
@@ -42,11 +121,12 @@ function parseFlags(argv) {
     bump,
     yes: args.has('--yes') || args.has('-y'),
     dryRun: args.has('--dry-run'),
+    skipFirebase: args.has('--skip-firebase'),
   };
 }
 
 async function main() {
-  const { bump, yes, dryRun } = parseFlags(process.argv.slice(2));
+  const { bump, yes, dryRun, skipFirebase } = parseFlags(process.argv.slice(2));
 
   // 1. 작업 트리 깨끗한지 확인
   const status = run('git', ['status', '--porcelain'], { capture: true }).stdout;
@@ -62,7 +142,7 @@ async function main() {
   }
 
   // 2. 원격 최신 정보 가져오기
-  console.log('\n[1/5] 원격 브랜치 상태 확인 중...');
+  console.log('\n[1/6] 원격 브랜치 상태 확인 중...');
   run('git', ['fetch', 'origin']);
 
   // 현재 브랜치가 main/production이 아닌데 main에 아직 안 합쳐진 커밋이 있으면 경고 후 중단
@@ -79,17 +159,26 @@ async function main() {
 
   const currentVersion = readVersion();
   const nextVersion = previewNextVersion(currentVersion, bump);
+  const firebaseProjectId = resolveFirebaseProjectId();
 
   console.log('');
   console.log('======================================================');
-  console.log('  신도관리시스템 · production 원클릭 자동 배포');
+  console.log('  연등관리시스템 · production 원클릭 자동 배포');
   console.log('======================================================');
-  console.log(`  현재 브랜치: ${startBranch}`);
-  console.log(`  버전 변경:   v${currentVersion} → v${nextVersion} (${bump})`);
-  console.log('  실행 순서:   main 최신화 → 버전 커밋·푸시 → production 머지·푸시 → GitHub Actions 자동 빌드');
+  console.log(`  현재 브랜치:   ${startBranch}`);
+  console.log(`  버전 변경:     v${currentVersion} → v${nextVersion} (${bump})`);
+  console.log(
+    `  Firebase 배포: ${skipFirebase ? '건너뜀 (--skip-firebase)' : `firestore:rules + functions (${firebaseProjectId || '미설정'})`}`,
+  );
+  console.log(
+    `  실행 순서:     main 최신화 → ${skipFirebase ? '' : 'Firebase 규칙·함수 배포 → '}버전 커밋·푸시 → production 머지·푸시 → GitHub Actions 자동 빌드`,
+  );
   console.log('');
 
   if (dryRun) {
+    if (!skipFirebase && !firebaseProjectId) {
+      throw new Error('Firebase 프로젝트 ID를 찾을 수 없습니다.');
+    }
     console.log('[dry-run] 사전 점검을 통과했습니다. 실제 변경 없이 종료합니다.');
     return;
   }
@@ -109,23 +198,32 @@ async function main() {
 
   let switched = false;
   try {
-    // 3. main 최신화 및 버전 업 + 커밋 + 푸시
-    console.log('\n[2/5] main 브랜치 최신화 중...');
+    // 3. main 최신화
+    console.log('\n[2/6] main 브랜치 최신화 중...');
     if (startBranch !== 'main') {
       run('git', ['checkout', 'main']);
       switched = true;
     }
     run('git', ['pull', '--ff-only', 'origin', 'main']);
 
-    console.log(`\n[3/5] 버전 올리기 및 main 푸시 중 (${bump})...`);
+    // 4. Firebase Firestore 규칙 + Cloud Functions 선배포 (신규 앱이 호출할 백엔드를 먼저 반영)
+    if (skipFirebase) {
+      console.log('\n[3/6] --skip-firebase 옵션으로 Firebase 규칙/Functions 배포를 건너뜁니다.');
+    } else {
+      console.log('\n[3/6] Firebase Firestore 규칙 및 Cloud Functions 배포 중...');
+      deployFirebaseBackend(resolveFirebaseProjectId());
+    }
+
+    // 5. 버전 업 + 커밋 + 푸시
+    console.log(`\n[4/6] 버전 올리기 및 main 푸시 중 (${bump})...`);
     runNpm(['version', bump, '--no-git-tag-version']);
     const actualVersion = readVersion();
     run('git', ['add', 'package.json', 'package-lock.json']);
     run('git', ['commit', '-m', `chore: release v${actualVersion}`]);
     run('git', ['push', 'origin', 'main']);
 
-    // 4. production 브랜치 머지 + 푸시 → GitHub Actions 자동 실행
-    console.log('\n[4/5] production 브랜치 머지 및 푸시 중...');
+    // 6. production 브랜치 머지 + 푸시 → GitHub Actions 자동 실행
+    console.log('\n[5/6] production 브랜치 머지 및 푸시 중...');
     const hasLocalProd = run('git', ['show-ref', '--verify', '--quiet', 'refs/heads/production'], { allowFail: true }).ok;
     if (hasLocalProd) {
       run('git', ['checkout', 'production']);
@@ -141,8 +239,8 @@ async function main() {
     run('git', ['merge', '--ff-only', 'main']);
     run('git', ['push', '-u', 'origin', 'production']);
 
-    // 5. 원래 브랜치로 복귀 (+ 버전 커밋 동기화)
-    console.log(`\n[5/5] 원래 브랜치(${startBranch})로 복귀 중...`);
+    // 7. 원래 브랜치로 복귀 (+ 버전 커밋 동기화)
+    console.log(`\n[6/6] 원래 브랜치(${startBranch})로 복귀 중...`);
     if (startBranch !== 'production') {
       run('git', ['checkout', startBranch]);
       if (startBranch !== 'main') {
@@ -155,10 +253,13 @@ async function main() {
 
     console.log('');
     console.log('======================================================');
-    console.log(`  v${actualVersion} production 푸시 완료!`);
+    console.log(`  v${actualVersion} production 배포 완료!`);
     console.log('======================================================');
-    console.log('GitHub Actions에서 Windows + macOS 자동 빌드 및 Dropbox 배포가 시작되었습니다.');
-    console.log('진행 상황 확인: https://github.com/jich0704/temple-member-manager/actions\n');
+    if (!skipFirebase) {
+      console.log('  - Firebase Firestore 규칙 및 Cloud Functions 배포 완료');
+    }
+    console.log('  - GitHub Actions에서 Windows + macOS 자동 빌드, Dropbox 업로드 및 구버전 정리(최신 2개 유지)가 시작되었습니다.');
+    console.log('  - 진행 상황 확인: https://github.com/jich0704/temple-member-manager/actions\n');
   } catch (err) {
     if (switched) {
       run('git', ['checkout', startBranch], { allowFail: true });
