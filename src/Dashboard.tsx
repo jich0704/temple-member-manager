@@ -5,15 +5,20 @@ import { ConfirmModal } from './components/ui/confirmModal';
 import { SolapiSetupModal } from './components/ui/solapiSetupModal';
 import { SmsSendModal } from './components/ui/smsSendModal';
 import { SmsHistoryModal } from './components/ui/smsHistoryModal';
-import { MasterAdminModal } from './components/ui/masterAdminModal';
 import { useMembers } from './hooks/useMembers';
 import { useSMS } from './hooks/useSms';
 import type { Member, Settings } from './types/member';
 import { Button } from './components/ui/button';
 import {
+  getSolapiSettings,
+  initializeLegacyTempleSolapi,
   loadCloudSettings,
   saveCloudSettings,
   syncTempleSummary,
+  saveTempleSolapi,
+  saveTempleSolapiBalance,
+  watchTempleSolapi,
+  type TempleSolapi,
   logTempleError,
   type TempleAccount,
 } from './service/firebaseSyncService';
@@ -35,67 +40,79 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [searchQuery, setSearchQuery] = useState('');
 
-  const { members, totalCount, totalPages, isLoading, locationStats, handleUpload, handleDeleteMembers, refreshAll, settings, handleUpdateSettings, handleExportExcel } = useMembers(
+  const { members, totalCount, totalPages, isLoading, locationStats, handleUpload, handleDeleteMembers, refreshAll, settings: deviceSettings, handleUpdateSettings, handleExportExcel } = useMembers(
     activeLocation, activeFilter, page, limit, sortKey, sortDir, searchQuery
   );
   
-  const { sendSMS, checkSolapiBalance, isSending } = useSMS();
+  const { sendSMS, isSending } = useSMS();
   const [modalState, setModalState] = useState<{ isOpen: boolean; title: string; message: string; isAlert: boolean; onConfirm: () => void } | null>(null);
-  const [solapiBalance, setSolapiBalance] = useState<number | null>(null);
-  const [isMasterAdminModalOpen, setIsMasterAdminModalOpen] = useState(false);
+  const [localBalance, setLocalBalance] = useState<number | null>(null);
+  const [templeSolapi, setTempleSolapi] = useState<TempleSolapi | null>(null);
+  const [balanceRefresh, setBalanceRefresh] = useState(0);
+  const templeId = account?.templeId;
+  const { solapiApiKey, solapiApiSecret, solapiSenderNumber } = getSolapiSettings(
+    templeId ? templeSolapi ?? undefined : deviceSettings
+  );
+  const settings = useMemo(() => ({
+    ...deviceSettings, solapiApiKey, solapiApiSecret, solapiSenderNumber,
+  }), [deviceSettings, solapiApiKey, solapiApiSecret, solapiSenderNumber]);
+  const solapiBalance = templeId ? templeSolapi?.balance ?? null : localBalance;
 
-  // totalPages가 줄어들어 현재 page가 범위를 초과하면 마지막 페이지로 보정
   useEffect(() => {
-    if (totalPages > 0 && page > totalPages) {
-      setPage(totalPages);
-    }
+    if (totalPages > 0 && page > totalPages) setPage(totalPages);
   }, [page, totalPages]);
 
-  // 로그인 시 클라우드 설정 로드하여 로컬 설정과 병합 (로컬 설정 우선 보존)
   useEffect(() => {
-    if (!account?.uid || account.isLocalMode || account.isMasterAdmin) return;
+    if (!templeId) return;
+    return watchTempleSolapi(templeId, setTempleSolapi);
+  }, [templeId]);
+
+  useEffect(() => {
+    if (!account?.uid || !templeId) return;
     let cancelled = false;
     Promise.all([
       window.api?.loadSettings?.().catch(() => null),
       loadCloudSettings(account.uid),
     ]).then(([localSaved, cloudData]) => {
       if (cancelled || !cloudData?.settings) return;
-      handleUpdateSettings({
-        ...settings,
-        ...cloudData.settings,
-        ...(localSaved && typeof localSaved === 'object' ? localSaved : {}),
-      });
-    });
-    return () => {
-      cancelled = true;
-    };
+      const { solapiApiKey, solapiApiSecret, solapiSenderNumber, ...preferences } = cloudData.settings;
+      if (account.uid === templeId) {
+        void initializeLegacyTempleSolapi(templeId, { solapiApiKey, solapiApiSecret, solapiSenderNumber })
+          .catch((error) => console.warn('[Firebase] 사찰 솔라피 설정 이전 실패:', error));
+      }
+      return handleUpdateSettings({ ...deviceSettings, ...preferences, ...localSaved });
+    }).catch((error) => console.warn('[Firebase] 설정 적용 실패:', error));
+    return () => { cancelled = true; };
+    // 로그인할 때만 기존 환경설정을 가져온다.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [account?.uid]);
+  }, [account?.uid, templeId]);
 
-  // 설정 변경 시 로컬 + 클라우드 동시 저장
   const handleSaveAndSyncSettings = async (newSettings: Settings) => {
-    await handleUpdateSettings(newSettings);
-    if (account?.uid && !account.isLocalMode && !account.isMasterAdmin) {
-      await saveCloudSettings(account.uid, { settings: newSettings });
+    if (!templeId || !account?.uid) {
+      await handleUpdateSettings(newSettings);
+      return;
+    }
+    const { solapiApiKey, solapiApiSecret, solapiSenderNumber, ...preferences } = newSettings;
+    await handleUpdateSettings({ ...preferences, ...getSolapiSettings(deviceSettings) });
+    await saveCloudSettings(account.uid, { settings: preferences });
+  };
+
+  const handleSaveSolapi = async (newSettings: Settings) => {
+    if (templeId) {
+      await saveTempleSolapi(templeId, newSettings);
+      setBalanceRefresh((value) => value + 1);
+    } else {
+      await handleUpdateSettings(newSettings);
     }
   };
 
-  // 위치별 요약 통계, 솔라피 잔액 및 현재 앱 버전 클라우드 동기화
   useEffect(() => {
     if (!account?.uid || account.isLocalMode || account.isMasterAdmin) return;
-    if (Object.keys(locationStats || {}).length === 0 && solapiBalance === null) return;
-    window.api
-      ?.getAppVersion?.()
-      .catch(() => '1.0.0')
-      .then((ver) => {
-        syncTempleSummary(account.uid, {
-          appVersion: ver || '1.0.0',
-          solapiBalance,
-          locationStats,
-        });
-      });
-  }, [account?.uid, account?.isLocalMode, locationStats, solapiBalance]);
-
+    if (Object.keys(locationStats || {}).length === 0) return;
+    window.api?.getAppVersion?.().catch(() => '1.0.0').then((ver) => {
+      void syncTempleSummary(account.uid, { appVersion: ver || '1.0.0', locationStats });
+    });
+  }, [account?.uid, account?.isLocalMode, account?.isMasterAdmin, locationStats]);
 
   // MDB 동기화 상태 및 오류 이력 클라우드 기록
   useEffect(() => {
@@ -121,29 +138,47 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
   }, [account?.uid, account?.isLocalMode]);
 
   useEffect(() => {
-    if (settings.solapiApiKey && settings.solapiApiSecret) {
-      checkSolapiBalance(settings.solapiApiKey, settings.solapiApiSecret)
-        .then(res => {
-          if (res.success && res.balance !== undefined) {
-            let bal = 0;
-            let point = 0;
-            const data = res.balance;
-            if (typeof data === 'object' && data !== null) {
-              bal = Number(data.balance || 0);
-              point = Number(data.point || 0);
-            } else {
-              bal = Number(data || 0);
-            }
-            setSolapiBalance(bal + point);
-          } else {
-            setSolapiBalance(null);
-          }
-        })
-        .catch(() => setSolapiBalance(null));
-    } else {
-      setSolapiBalance(null);
+    const credentials = { solapiApiKey, solapiApiSecret, solapiSenderNumber };
+    void window.api?.setSolapiSession?.(credentials);
+    return () => { void window.api?.setSolapiSession?.(null); };
+  }, [solapiApiKey, solapiApiSecret, solapiSenderNumber]);
+
+  useEffect(() => {
+    if (!window.api || !solapiApiKey || !solapiApiSecret) {
+      setLocalBalance(null);
+      return;
     }
-  }, [settings.solapiApiKey, settings.solapiApiSecret]);
+    let cancelled = false;
+    let checking = false;
+    const refreshBalance = async () => {
+      if (checking) return;
+      checking = true;
+      try {
+        const result = await window.api.getSolapiBalance({ apiKey: solapiApiKey, apiSecret: solapiApiSecret });
+        if (cancelled || !result.success || result.balance === undefined) return;
+        const data = result.balance;
+        const balance = typeof data === 'object' && data !== null
+          ? Number(data.balance || 0) + Number(data.point || 0)
+          : Number(data);
+        if (!Number.isFinite(balance)) return;
+        if (templeId) {
+          await saveTempleSolapiBalance(templeId, { solapiApiKey, solapiApiSecret, solapiSenderNumber }, balance);
+        } else {
+          setLocalBalance(balance);
+        }
+      } catch (error) {
+        if (!cancelled) console.warn('솔라피 잔액을 갱신하지 못했습니다.', error);
+      } finally {
+        checking = false;
+      }
+    };
+    void refreshBalance();
+    const timer = window.setInterval(refreshBalance, 60_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [templeId, solapiApiKey, solapiApiSecret, solapiSenderNumber, balanceRefresh]);
 
   // SMS 관련 상태
   const [isSetupModalOpen, setIsSetupModalOpen] = useState(false);
@@ -182,6 +217,7 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
     });
     
     if (result.success) {
+      setBalanceRefresh((value) => value + 1);
       setIsSendModalOpen(false);
       await refreshAll();
       const failedCount = result.failedCount || 0;
@@ -298,11 +334,6 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
             locations={locations}
             account={account}
             onLogout={onLogout}
-            onOpenMasterAdmin={
-              account?.isMasterAdmin || account?.canCreateTemple
-                ? () => setIsMasterAdminModalOpen(true)
-                : undefined
-            }
           />
         </div>
 
@@ -425,11 +456,6 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
       </div>
 
       <div className="menu-font-scope" style={menuFontStyle}>
-        <MasterAdminModal
-          isOpen={Boolean((account?.isMasterAdmin || account?.canCreateTemple) && isMasterAdminModalOpen)}
-          allowGrantCreatePermission={Boolean(account?.isMasterAdmin)}
-          onClose={() => setIsMasterAdminModalOpen(false)}
-        />
         <ConfirmModal
           isOpen={modalState?.isOpen || false}
           title={modalState?.title || ''}
@@ -445,12 +471,12 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
           isOpen={isSetupModalOpen}
           onClose={() => setIsSetupModalOpen(false)}
           settings={settings}
-          onSaveSettings={handleSaveAndSyncSettings}
+          onSaveSettings={handleSaveSolapi}
           onSuccess={() => {
             setModalState({
               isOpen: true,
               title: '연동 성공',
-              message: '솔라피 계정이 성공적으로 연동되었습니다.\n이제 문자 발송이 가능합니다.',
+              message: '사찰의 공용 솔라피 설정을 저장했습니다.\n이제 문자 발송이 가능합니다.',
               isAlert: true,
               onConfirm: () => setModalState(null),
             });

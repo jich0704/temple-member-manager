@@ -78,7 +78,7 @@ function getFailedTargetsFromError(error) {
   }));
 }
 
-module.exports = function setupSmsService(ipcMain, settingsStore, app) {
+module.exports = function setupSmsService(ipcMain, getSolapiSession, app) {
   const smsHistoryPath = path.join(app.getPath('userData'), 'sms-history.json');
 
   function saveSmsHistory(historyItem) {
@@ -128,8 +128,8 @@ module.exports = function setupSmsService(ipcMain, settingsStore, app) {
   ipcMain.handle('send-sms', async (_, payload) => {
     let temporaryImageDir = null;
     try {
-      const settings = settingsStore.store;
-      if (!settings.solapiApiKey || !settings.solapiApiSecret || !settings.solapiSenderNumber) {
+      const settings = getSolapiSession();
+      if (!settings?.solapiApiKey || !settings.solapiApiSecret || !settings.solapiSenderNumber) {
         throw new Error('솔라피 계정 정보나 발신번호가 설정되지 않았습니다.');
       }
       

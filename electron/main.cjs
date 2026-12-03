@@ -182,6 +182,8 @@ function setupAutoUpdater() {
   return true;
 }
 
+let solapiSession = null;
+
 function createWindow() {
   const windowState = getSavedWindowState();
   const win = new BrowserWindow({
@@ -205,6 +207,11 @@ function createWindow() {
   }
 
   win.on('close', () => saveWindowState(win));
+  win.on('closed', () => { solapiSession = null; });
+  win.webContents.on('did-start-navigation', ({ isMainFrame, isInPlace }) => {
+    if (isMainFrame && !isInPlace) solapiSession = null;
+  });
+  win.webContents.on('render-process-gone', () => { solapiSession = null; });
 
   if (app.isPackaged) {
     const indexPath = path.join(process.resourcesPath, 'app', 'dist', 'index.html');
@@ -219,8 +226,12 @@ app.whenReady().then(() => {
   
   // 각종 서비스 초기화 및 IPC 핸들러 등록
   setupMemberService(ipcMain, memberRepository);
-  const { saveSmsHistory, getSendOutcome, getFailedTargetsFromError } = setupSmsService(ipcMain, settingsStore, app);
-  setupAutoSmsService(ipcMain, store, settingsStore, app, saveSmsHistory, memberRepository, getSendOutcome, getFailedTargetsFromError);
+  ipcMain.handle('set-solapi-session', (_event, credentials) => {
+    solapiSession = credentials;
+  });
+  const getSolapiSession = () => solapiSession;
+  const { saveSmsHistory, getSendOutcome, getFailedTargetsFromError } = setupSmsService(ipcMain, getSolapiSession, app);
+  setupAutoSmsService(ipcMain, store, getSolapiSession, app, saveSmsHistory, memberRepository, getSendOutcome, getFailedTargetsFromError);
   setupMdbService(ipcMain, memberRepository, settingsStore, app);
   const updatesConfigured = setupAutoUpdater();
 

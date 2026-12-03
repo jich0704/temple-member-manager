@@ -12,6 +12,7 @@ import {
   collection,
   addDoc,
   onSnapshot,
+  runTransaction,
 } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import {
@@ -31,7 +32,7 @@ export interface TempleAccount {
   isActive: boolean;
   isLocalMode?: boolean;
   isMasterAdmin?: boolean;
-  canCreateTemple?: boolean;
+  templeId?: string;
 }
 
 export type ErrorLogCategory = 'MDB_SYNC' | 'SMS_SEND' | 'AUTO_SMS' | 'APP_RUNTIME';
@@ -39,7 +40,6 @@ export type ErrorLogCategory = 'MDB_SYNC' | 'SMS_SEND' | 'AUTO_SMS' | 'APP_RUNTI
 export interface TempleSummaryPatch {
   appVersion?: string;
   lastActiveAt?: string;
-  solapiBalance?: number | null;
 
   mdbStatus?: {
     state: 'idle' | 'syncing' | 'error';
@@ -138,13 +138,17 @@ async function getApprovedTempleAccount(user: User): Promise<TempleAccount | nul
   const data = templeSnap.data();
   if (data.isActive !== true) return null;
 
+  const templeId = typeof data.templeId === 'string' ? data.templeId : user.uid;
+  const temple = templeId === user.uid ? data : (await getDoc(doc(db, 'temples', templeId))).data();
+  if (!temple || temple.templeDeletedAt) return null;
+
   return {
     uid: user.uid,
+    templeId,
     loginId: typeof data.loginId === 'string' ? data.loginId : user.email?.split('@')[0] || user.uid,
-    templeName: typeof data.templeName === 'string' ? data.templeName : user.email?.split('@')[0] || '사찰',
+    templeName: typeof temple.templeName === 'string' ? temple.templeName : user.email?.split('@')[0] || '사찰',
     isActive: true,
     isLocalMode: false,
-    canCreateTemple: data.canCreateTemple === true,
   };
 }
 
@@ -297,116 +301,80 @@ export async function logoutTempleAccount(): Promise<void> {
   }
 }
 
-export interface CreateTempleAccountInput {
-  loginId: string;
-  templeName: string;
-  password: string;
-  canCreateTemple?: boolean;
-}
-
-export interface CreatedTempleAccount {
-  uid: string;
-  loginId: string;
-  templeName: string;
-  email: string;
-  canCreateTemple?: boolean;
-}
-
-export interface ManagedTempleAccount {
-  uid: string;
-  loginId: string;
-  templeName: string;
-  isActive: boolean;
-  canCreateTemple: boolean;
-  createdByLoginId: string;
-  createdByName: string;
-  createdAt: string | null;
-  lastLoginAt: string | null;
-  appVersion: string | null;
+export interface ManagedTemple {
+  id: string;
+  name: string;
   solapiBalance: number | null;
-  mdbStatus: {
-    state: string;
-    lastSyncAt: string | null;
-    rowCount: number | null;
-    lastError: string;
-  } | null;
+  accounts: { uid: string; loginId: string; isActive: boolean }[];
 }
 
-/** 마스터 관리자만 호출 가능한 Cloud Function으로 사찰 인증 계정과 승인 문서를 함께 만든다. */
-export async function createTempleAccount(input: CreateTempleAccountInput): Promise<CreatedTempleAccount> {
+async function callAdmin<Input, Output = void>(name: string, data: Input): Promise<Output> {
   if (!functions) throw new Error('Firebase 관리자 기능이 설정되지 않았습니다.');
-  const callable = httpsCallable<CreateTempleAccountInput, CreatedTempleAccount>(functions, 'createTempleAccount');
-  try {
-    const result = await callable(input);
-    return result.data;
-  } catch (error: any) {
-    const code = String(error?.code || '');
-    if (code.endsWith('permission-denied')) throw new Error('마스터 관리자 권한이 필요합니다.');
-    if (code.endsWith('already-exists')) throw new Error('이미 사용 중인 사찰 아이디입니다.');
-    throw new Error(error?.message || '사찰 계정을 만들지 못했습니다.');
-  }
+  const result = await httpsCallable<Input, Output>(functions, name)(data);
+  return result.data;
 }
 
-/** 마스터 관리자 전용: 등록된 사찰 계정 목록 조회 */
-export async function listTempleAccounts(): Promise<ManagedTempleAccount[]> {
-  if (!functions) throw new Error('Firebase 관리자 기능이 설정되지 않았습니다.');
-  const callable = httpsCallable<void, { accounts: ManagedTempleAccount[] }>(functions, 'listTempleAccounts');
-  try {
-    const result = await callable();
-    return result.data?.accounts ?? [];
-  } catch (error: any) {
-    const code = String(error?.code || '');
-    if (code.endsWith('permission-denied')) throw new Error('마스터 관리자 권한이 필요합니다.');
-    throw new Error(error?.message || '사찰 계정 목록을 불러오지 못했습니다.');
-  }
+export const listTemples = () => callAdmin<undefined, { temples: ManagedTemple[] }>('listTemples', undefined);
+export const createTemple = (templeName: string) => callAdmin('createTemple', { templeName });
+export const createTempleAccount = (input: { templeId: string; loginId: string; password: string }) =>
+  callAdmin('createTempleAccount', input);
+export const deleteTempleAccount = (uid: string) => callAdmin('deleteTempleAccount', { uid });
+export const deleteTemple = (templeId: string) => callAdmin('deleteTemple', { templeId });
+
+export type SolapiSettings = Pick<Settings, 'solapiApiKey' | 'solapiApiSecret' | 'solapiSenderNumber'>;
+
+export function getSolapiSettings(settings?: SolapiSettings) {
+  return {
+    solapiApiKey: settings?.solapiApiKey || '',
+    solapiApiSecret: settings?.solapiApiSecret || '',
+    solapiSenderNumber: settings?.solapiSenderNumber || '',
+  };
 }
 
-/** 마스터 관리자 전용: 사찰 계정 활성/비활성 전환 */
-export async function setTempleAccountActive(uid: string, isActive: boolean): Promise<{ uid: string; isActive: boolean }> {
-  if (!functions) throw new Error('Firebase 관리자 기능이 설정되지 않았습니다.');
-  const callable = httpsCallable<{ uid: string; isActive: boolean }, { uid: string; isActive: boolean }>(
-    functions,
-    'setTempleAccountActive'
-  );
-  try {
-    const result = await callable({ uid, isActive });
-    return result.data;
-  } catch (error: any) {
-    const code = String(error?.code || '');
-    if (code.endsWith('permission-denied')) throw new Error('마스터 관리자 권한이 필요합니다.');
-    throw new Error(error?.message || '사찰 계정 상태를 변경하지 못했습니다.');
-  }
+export type TempleSolapi = ReturnType<typeof getSolapiSettings> & { balance: number | null };
+
+export function watchTempleSolapi(templeId: string, onChange: (config: TempleSolapi | null) => void) {
+  if (!db) return () => {};
+  return onSnapshot(doc(db, 'temples', templeId, 'config', 'solapi'), (snapshot) => {
+    const data = snapshot.data();
+    onChange(data ? { ...getSolapiSettings(data), balance: typeof data.balance === 'number' ? data.balance : null } : null);
+  }, () => onChange(null));
 }
 
-export interface UpdateTempleAccountInput {
-  uid: string;
-  templeName?: string;
-  canCreateTemple?: boolean;
-  password?: string;
+export async function initializeLegacyTempleSolapi(templeId: string, settings: SolapiSettings) {
+  if (!db || !settings.solapiApiKey || !settings.solapiApiSecret) return;
+  const ref = doc(db, 'temples', templeId, 'config', 'solapi');
+  await runTransaction(db, async (transaction) => {
+    if (!(await transaction.get(ref)).exists()) {
+      transaction.set(ref, { ...getSolapiSettings(settings), balance: null });
+    }
+  });
 }
 
-/** 마스터 관리자 전용: 사찰명, 발급권한, 비밀번호 수정 */
-export async function updateTempleAccount(
-  input: UpdateTempleAccountInput
-): Promise<{ uid: string; templeName?: string; canCreateTemple?: boolean; passwordReset: boolean }> {
-  if (!functions) throw new Error('Firebase 관리자 기능이 설정되지 않았습니다.');
-  const callable = httpsCallable<
-    UpdateTempleAccountInput,
-    { uid: string; templeName?: string; canCreateTemple?: boolean; passwordReset: boolean }
-  >(functions, 'updateTempleAccount');
-  try {
-    const result = await callable(input);
-    return result.data;
-  } catch (error: any) {
-    const code = String(error?.code || '');
-    if (code.endsWith('permission-denied')) throw new Error('마스터 관리자 권한이 필요합니다.');
-    throw new Error(error?.message || '사찰 계정 정보를 수정하지 못했습니다.');
-  }
+export async function saveTempleSolapi(templeId: string, settings: SolapiSettings) {
+  if (!db) throw new Error('Firebase 연결 설정이 없습니다.');
+  await setDoc(doc(db, 'temples', templeId, 'config', 'solapi'), {
+    ...getSolapiSettings(settings),
+    balance: null,
+  });
+}
+
+export async function saveTempleSolapiBalance(templeId: string, settings: SolapiSettings, balance: number | null) {
+  if (!db) return;
+  const ref = doc(db, 'temples', templeId, 'config', 'solapi');
+  await runTransaction(db, async (transaction) => {
+    const current = (await transaction.get(ref)).data();
+    if (current && current.solapiApiKey === settings.solapiApiKey
+      && current.solapiApiSecret === settings.solapiApiSecret
+      && current.solapiSenderNumber === settings.solapiSenderNumber && current.balance !== balance) {
+      transaction.update(ref, { balance });
+    }
+  });
 }
 
 /**
  * 1. 사찰 실시간 요약 상태 동기화 (temples/{uid})
- * - 48만 건 원본 대신 요약 통계(locationStats), 솔라피 잔액, MDB 동기화 상태만 가볍게 업데이트
+ * - 48만 건 원본 대신 요약 통계(locationStats), MDB 동기화 상태만 가볍게 업데이트
  */
 export async function syncTempleSummary(uid: string, patch: TempleSummaryPatch): Promise<void> {
   if (!isFirebaseConfigured || !db || !uid || uid.startsWith('local-')) return;
