@@ -1,4 +1,4 @@
-import { ExternalLink, Loader2, ShieldAlert, HelpCircle } from 'lucide-react';
+import { Loader2, ShieldAlert, HelpCircle } from 'lucide-react';
 import { useState, useEffect } from 'react';
 import { useSMS } from '../../hooks/useSms';
 import type { Settings } from '../../types/member';
@@ -10,7 +10,7 @@ interface SolapiSetupModalProps {
   isOpen: boolean;
   onClose: () => void;
   settings: Settings;
-  onSaveSettings: (settings: Settings) => void;
+  onSaveSettings: (settings: Settings) => Promise<void>;
   onSuccess?: () => void;
 }
 
@@ -36,10 +36,6 @@ export const SolapiSetupModal = ({ isOpen, onClose, settings, onSaveSettings, on
 
   if (!isOpen) return null;
 
-  const handleOpenSolapi = () => {
-    window.api.openExternal('https://solapi.com/');
-  };
-
   const handleSave = async () => {
     if (!apiKey.trim() || !apiSecret.trim() || !senderNumber.trim()) {
       setErrorMsg('모든 항목을 입력해주세요.');
@@ -49,21 +45,24 @@ export const SolapiSetupModal = ({ isOpen, onClose, settings, onSaveSettings, on
     setIsChecking(true);
     setErrorMsg('');
 
-    // 실제 API 연동 검증 (잔액 조회 테스트)
-    const result = await checkSolapiBalance(apiKey.trim(), apiSecret.trim());
-    setIsChecking(false);
-
-    if (result.success) {
-      onSaveSettings({
+    try {
+      const result = await checkSolapiBalance(apiKey.trim(), apiSecret.trim());
+      if (!result.success) {
+        setErrorMsg(result.error || 'API 키 혹은 시크릿 키가 올바르지 않습니다.');
+        return;
+      }
+      await onSaveSettings({
         ...settings,
         solapiApiKey: apiKey.trim(),
         solapiApiSecret: apiSecret.trim(),
-        solapiSenderNumber: senderNumber.trim()
+        solapiSenderNumber: senderNumber.trim(),
       });
-      if (onSuccess) onSuccess();
+      onSuccess?.();
       onClose();
-    } else {
-      setErrorMsg(result.error || 'API 키 혹은 시크릿 키가 올바르지 않습니다.');
+    } catch {
+      setErrorMsg('솔라피 설정을 저장하지 못했습니다. 연결 상태를 확인해 주세요.');
+    } finally {
+      setIsChecking(false);
     }
   };
 
@@ -77,8 +76,8 @@ export const SolapiSetupModal = ({ isOpen, onClose, settings, onSaveSettings, on
             <ShieldAlert className="w-5 h-5" />
           </div>
           <div>
-            <h2 className="text-lg font-bold text-gray-800">문자 서비스 연동</h2>
-            <p className="text-sm text-gray-500">안전한 발송을 위해 API 키 연동이 필요합니다.</p>
+            <h2 className="text-lg font-bold text-gray-800">사찰 문자 서비스 연동</h2>
+            <p className="text-sm text-gray-500">같은 사찰의 계정이 이 설정을 함께 사용합니다.</p>
           </div>
         </div>
 

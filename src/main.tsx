@@ -1,4 +1,4 @@
-import { StrictMode, Component, useEffect, useState } from 'react';
+import { StrictMode, Component, Suspense, lazy, useEffect, useState } from 'react';
 import type { ErrorInfo, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import Dashboard from './Dashboard';
@@ -96,13 +96,21 @@ const AppRoot = () => {
     return <MasterAdminPage account={authState.account} onLogout={handleLogout} />;
   }
 
-  return <Dashboard account={authState.account} onLogout={handleLogout} />;
+  return <Dashboard key={authState.account.uid} account={authState.account} onLogout={handleLogout} />;
 };
+
+const AdminPreview = import.meta.env.DEV && new URLSearchParams(window.location.search).get('preview') === 'admin'
+  ? lazy(() => import('./components/MasterAdminPreview'))
+  : null;
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ErrorBoundary>
-      <AppRoot />
+      {AdminPreview ? (
+        <Suspense fallback={<p className="p-6 text-sm text-slate-500">미리보기를 불러오는 중입니다.</p>}>
+          <AdminPreview />
+        </Suspense>
+      ) : <AppRoot />}
     </ErrorBoundary>
   </StrictMode>,
 );

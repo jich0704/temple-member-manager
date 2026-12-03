@@ -20,7 +20,7 @@ function applyMacros(template, member) {
   return finalMessage;
 }
 
-module.exports = function setupAutoSmsService(ipcMain, store, settingsStore, app, saveSmsHistory, memberRepository, getSendOutcome, getFailedTargetsFromError) {
+module.exports = function setupAutoSmsService(ipcMain, store, getSolapiSession, app, saveSmsHistory, memberRepository, getSendOutcome, getFailedTargetsFromError) {
   ipcMain.handle('get-auto-sms-config', () => {
     return store.get('autoSmsConfig') || null;
   });
@@ -44,7 +44,7 @@ module.exports = function setupAutoSmsService(ipcMain, store, settingsStore, app
   }
 
   async function checkAndRunAutoSms() {
-    if (isAutoSmsRunning) return;
+    if (isAutoSmsRunning || !getSolapiSession()?.solapiApiKey) return;
     const config = store.get('autoSmsConfig');
     if (!config || !config.enabled || !config.time) return;
 
@@ -76,8 +76,8 @@ module.exports = function setupAutoSmsService(ipcMain, store, settingsStore, app
   }
 
   async function executeAutoSms(config) {
-    const settings = settingsStore.store;
-    if (!settings.solapiApiKey || !settings.solapiApiSecret || !settings.solapiSenderNumber) {
+    const settings = getSolapiSession();
+    if (!settings?.solapiApiKey || !settings.solapiApiSecret || !settings.solapiSenderNumber) {
       console.error('[AutoSms] 솔라피 설정이 없어 자동발송 취소');
       return { ok: false };
     }

@@ -12,13 +12,21 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/temples/$(templeId)).data.isActive == true;
     }
 
+    function isActiveTempleMember(templeId) {
+      let profile = get(/databases/$(database)/documents/temples/$(request.auth.uid)).data;
+      return profile.isActive == true
+        && profile.get('templeId', request.auth.uid) == templeId
+        && !('templeDeletedAt' in get(/databases/$(database)/documents/temples/$(templeId)).data);
+    }
+
     // 사찰 기본 프로필은 관리자(Admin SDK)만 만들고, 앱은 운영 상태 필드를 수정하지 못한다.
     function changesOnly(allowedKeys) {
       return request.resource.data.diff(resource.data).affectedKeys().hasOnly(allowedKeys);
     }
 
     match /temples/{templeId} {
-      allow get: if isTempleOwner(templeId);
+      allow get: if isTempleOwner(templeId)
+        || (request.auth != null && isActiveTempleMember(templeId));
       allow list, create, delete: if false;
       allow update: if isActiveTempleOwner(templeId)
         && changesOnly([
@@ -32,6 +40,10 @@ service cloud.firestore {
 
       match /config/settings {
         allow read, write: if isActiveTempleOwner(templeId);
+      }
+
+      match /config/solapi {
+        allow read, create, update: if request.auth != null && isActiveTempleMember(templeId);
       }
 
       match /sms_history/{historyId} {

@@ -76,6 +76,7 @@ declare global {
       getSolapiBalance: (keys: { apiKey: string; apiSecret: string }) => Promise<{ success: boolean; balance?: any; error?: string }>;
       openExternal: (url: string) => Promise<boolean>;
       loadSettings: () => Promise<Settings>;
+      setSolapiSession: (credentials: Pick<Settings, 'solapiApiKey' | 'solapiApiSecret' | 'solapiSenderNumber'> | null) => Promise<void>;
       saveSettings: (settings: Settings) => Promise<void>;
       getSmsHistory: () => Promise<any[]>;
       clearSmsHistory: () => Promise<boolean>;

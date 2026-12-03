@@ -60,7 +60,7 @@ async function main() {
   const rl = readline.createInterface({ input, output });
 
   console.log('\n======================================================');
-  console.log('  신도관리시스템 Firebase 원클릭 운영 셋업');
+  console.log('  연등관리시스템 Firebase 원클릭 운영 셋업');
   console.log('======================================================\n');
   console.log('사전 준비 확인:');
   console.log('  1) Firebase 콘솔에서 프로젝트 생성 + Blaze 요금제 연결');

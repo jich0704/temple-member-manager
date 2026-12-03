@@ -61,7 +61,7 @@ export const LoginPage = ({ onLoginSuccess, errorMessage: initialErrorMessage }:
             </span>
           </div>
           <h1 className="text-[22px] font-bold text-slate-900 tracking-tight">
-            신도 관리 시스템
+            연등 관리 시스템
           </h1>
         </div>
 
