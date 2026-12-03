@@ -557,7 +557,7 @@ export const MasterAdminPage = ({ account, onLogout }: Props) => {
         {/* 일반 사찰 계정 테이블 카드 */}
         {renderAccountSection(
           '일반 사찰 계정',
-          '신도 관리 전용 일반 계정',
+          '연등 관리 전용 일반 계정',
           regularAccounts,
           'bg-[#F2F4F6] text-[#6B7684]',
           '등록된 일반 사찰 계정이 없어요.'
