@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const path = require('path');
 const Store = require('electron-store').default;
 const { autoUpdater } = require('electron-updater');
-const { DropboxUpdateProvider } = require('./services/dropboxUpdateProvider.cjs');
+const { DropboxUpdateProvider, dropboxDownloadUrl, compareSemver } = require('./services/dropboxUpdateProvider.cjs');
 
 const setupMemberService = require('./services/memberService.cjs');
 const setupSmsService = require('./services/smsService.cjs');
@@ -118,7 +118,63 @@ function saveWindowState(win) {
   });
 }
 
+function getDropboxManifestUrl() {
+  let manifestUrl = (process.env.DROPBOX_UPDATE_MANIFEST_URL || '').trim();
+  if (!manifestUrl && app.isPackaged) {
+    try {
+      const configPath = path.join(process.resourcesPath, 'dropbox-update.json');
+      const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      manifestUrl = String(parsed?.manifestUrl || '').trim();
+    } catch {
+      // ignore missing config
+    }
+  }
+  return manifestUrl;
+}
+
+async function checkForMacDropboxUpdate({ silent = true } = {}) {
+  const manifestUrl = getDropboxManifestUrl();
+  if (!manifestUrl) {
+    return { ok: false, message: 'Dropbox 업데이트 설정을 확인할 수 없습니다.' };
+  }
+  const downloadUrl = dropboxDownloadUrl(manifestUrl, '.json').href;
+  const res = await fetch(downloadUrl, { cache: 'no-store' });
+  if (!res.ok) {
+    throw new Error(`업데이트 정보 조회 실패 (HTTP ${res.status})`);
+  }
+  const data = await res.json();
+  const macInfo = data?.mac;
+  const remoteVersion = typeof macInfo?.version === 'string' ? macInfo.version : '';
+  const currentVersion = app.getVersion();
+  if (!remoteVersion || compareSemver(remoteVersion, currentVersion) <= 0) {
+    return { ok: true, version: currentVersion, updated: false };
+  }
+
+  const targetLink = macInfo?.dmgUrl || macInfo?.zipUrl || '';
+  if (!targetLink) {
+    return { ok: false, message: 'macOS 설치 파일 링크가 등록되어 있지 않습니다.' };
+  }
+  const directDownloadUrl = dropboxDownloadUrl(targetLink, ['.dmg', '.zip']).href;
+
+  const result = await dialog.showMessageBox({
+    type: 'info',
+    title: '새 버전 업데이트 안내',
+    message: `새로운 macOS 버전(v${remoteVersion})이 출시되었습니다.\n지금 최신 설치 파일을 다운로드하시겠습니까?`,
+    detail: '다운로드된 설치 파일(.dmg)을 열어 응용 프로그램 폴더에 덮어쓰면 기존 신도 데이터와 설정이 그대로 유지됩니다.',
+    buttons: ['지금 다운로드', '나중에'],
+    defaultId: 0,
+    cancelId: 1,
+  });
+  if (result.response === 0) {
+    await shell.openExternal(directDownloadUrl);
+  }
+  return { ok: true, version: remoteVersion, updated: true, silent };
+}
+
 async function checkForAppUpdates() {
+  if (process.platform === 'darwin') {
+    return checkForMacDropboxUpdate({ silent: false });
+  }
   const result = await autoUpdater.checkForUpdates();
   // electron-updater emits its error event before rejecting the download.
   result?.downloadPromise?.catch(() => {});
@@ -126,7 +182,20 @@ async function checkForAppUpdates() {
 }
 
 function setupAutoUpdater() {
-  if (!app.isPackaged || process.platform !== 'win32') return false;
+  if (!app.isPackaged) return false;
+
+  if (process.platform === 'darwin') {
+    const manifestUrl = getDropboxManifestUrl();
+    if (!manifestUrl) return false;
+    setTimeout(() => {
+      checkForMacDropboxUpdate({ silent: true }).catch((err) => {
+        console.warn('[AutoUpdater] macOS 초기 업데이트 체크 실패:', err?.message || err);
+      });
+    }, 3000);
+    return true;
+  }
+
+  if (process.platform !== 'win32') return false;
 
   try {
     const configPath = path.join(process.resourcesPath, 'dropbox-update.json');
@@ -182,6 +251,24 @@ function setupAutoUpdater() {
   return true;
 }
 
+function getAppIconPath() {
+  const isMac = process.platform === 'darwin';
+  const candidates = app.isPackaged
+    ? isMac
+      ? [path.join(__dirname, '../dist/icon.png')]
+      : [
+          path.join(__dirname, '../dist/icon.ico'),
+          path.join(__dirname, '../dist/icon.png'),
+        ]
+    : isMac
+    ? [path.join(__dirname, '../public/icon.png')]
+    : [
+        path.join(__dirname, '../public/icon.ico'),
+        path.join(__dirname, '../public/icon.png'),
+      ];
+  return candidates.find((candidate) => fs.existsSync(candidate));
+}
+
 let solapiSession = null;
 
 function createWindow() {
@@ -191,7 +278,7 @@ function createWindow() {
     y: windowState.y,
     width: windowState.width,
     height: windowState.height,
-    icon: path.join(__dirname, '../public/icon.png'),
+    icon: getAppIconPath(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -240,32 +327,41 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle('get-dropbox-release-info', async () => {
-    let manifestUrl = (process.env.DROPBOX_UPDATE_MANIFEST_URL || '').trim();
-    if (!manifestUrl && app.isPackaged) {
-      try {
-        const configPath = path.join(process.resourcesPath, 'dropbox-update.json');
-        const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-        manifestUrl = String(parsed?.manifestUrl || '').trim();
-      } catch {
-        // ignore missing config
-      }
-    }
+    const manifestUrl = getDropboxManifestUrl();
     if (!manifestUrl) {
       return { configured: false };
     }
     try {
-      const { dropboxDownloadUrl } = require('./services/dropboxUpdateProvider.cjs');
       const downloadUrl = dropboxDownloadUrl(manifestUrl, '.json').href;
       const res = await fetch(downloadUrl, { cache: 'no-store' });
       if (!res.ok) {
         return { configured: true, error: `조회 실패 (HTTP ${res.status})` };
       }
       const data = await res.json();
+      const platformInfo =
+        process.platform === 'darwin' && data?.mac
+          ? data.mac
+          : data?.win || data;
       return {
         configured: true,
-        version: typeof data?.version === 'string' ? data.version : '',
-        size: typeof data?.size === 'number' ? data.size : null,
-        installerUrl: typeof data?.installerUrl === 'string' ? data.installerUrl : '',
+        version: typeof platformInfo?.version === 'string'
+          ? platformInfo.version
+          : typeof data?.version === 'string'
+          ? data.version
+          : '',
+        size: typeof platformInfo?.size === 'number'
+          ? platformInfo.size
+          : typeof data?.size === 'number'
+          ? data.size
+          : null,
+        installerUrl:
+          typeof platformInfo?.installerUrl === 'string'
+            ? platformInfo.installerUrl
+            : typeof platformInfo?.dmgUrl === 'string'
+            ? platformInfo.dmgUrl
+            : typeof data?.installerUrl === 'string'
+            ? data.installerUrl
+            : '',
       };
     } catch (error) {
       return { configured: true, error: error?.message || 'Dropbox 버전 정보를 불러오지 못했습니다.' };
@@ -273,15 +369,15 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle('check-for-updates', async () => {
-    if (!app.isPackaged || process.platform !== 'win32') {
-      return { ok: false, message: '자동 업데이트 확인은 설치된 배포판(.exe)에서 동작합니다.' };
+    if (!app.isPackaged || (process.platform !== 'win32' && process.platform !== 'darwin')) {
+      return { ok: false, message: '자동 업데이트 확인은 설치된 배포판(.exe / .app)에서 동작합니다.' };
     }
     if (!updatesConfigured) {
       return { ok: false, message: 'Dropbox 자동 업데이트 설정을 확인할 수 없습니다.' };
     }
     try {
       const res = await checkForAppUpdates();
-      return { ok: true, version: res?.updateInfo?.version || app.getVersion() };
+      return { ok: true, version: res?.updateInfo?.version || res?.version || app.getVersion() };
     } catch (error) {
       return { ok: false, message: error?.message || '업데이트 확인 실패' };
     }

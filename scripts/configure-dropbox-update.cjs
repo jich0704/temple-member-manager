@@ -1,14 +1,31 @@
-const { writeFile } = require('node:fs/promises');
+const { readdir, writeFile } = require('node:fs/promises');
 const path = require('node:path');
 const { dropboxDownloadUrl } = require('../electron/services/dropboxUpdateProvider.cjs');
 
-module.exports = async ({ appOutDir, electronPlatformName }) => {
+async function resolveResourcesDir(appOutDir, electronPlatformName, packager) {
+  if (electronPlatformName === 'win32') {
+    return path.join(appOutDir, 'resources');
+  }
+  if (electronPlatformName === 'darwin') {
+    const appName = packager?.appInfo?.productFilename
+      ? `${packager.appInfo.productFilename}.app`
+      : (await readdir(appOutDir)).find((name) => name.endsWith('.app'));
+    if (!appName) return null;
+    return path.join(appOutDir, appName, 'Contents', 'Resources');
+  }
+  return null;
+}
+
+module.exports = async ({ appOutDir, electronPlatformName, packager }) => {
   const link = process.env.DROPBOX_UPDATE_MANIFEST_URL?.trim();
-  if (electronPlatformName !== 'win32' || !link) return;
+  if (!link) return;
+
+  const resourcesDir = await resolveResourcesDir(appOutDir, electronPlatformName, packager);
+  if (!resourcesDir) return;
 
   const manifestUrl = dropboxDownloadUrl(link, '.json');
   await writeFile(
-    path.join(appOutDir, 'resources', 'dropbox-update.json'),
+    path.join(resourcesDir, 'dropbox-update.json'),
     JSON.stringify({ manifestUrl: manifestUrl.href }),
   );
 };

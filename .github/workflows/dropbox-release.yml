@@ -1,0 +1,129 @@
+name: Dropbox 운영 자동 배포 (production)
+
+on:
+  push:
+    branches:
+      - production
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: '배포할 운영체제를 선택하세요'
+        required: true
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - win
+          - mac
+
+concurrency:
+  group: dropbox-release-production
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: 운영 브랜치 및 시크릿 사전 점검
+    runs-on: ubuntu-latest
+    steps:
+      - name: production 브랜치 전용 실행 확인
+        run: |
+          if [ "${{ github.ref }}" != "refs/heads/production" ]; then
+            echo "::error::운영 자동 배포는 반드시 production 브랜치에서만 실행해야 합니다. (현재: ${{ github.ref }})"
+            exit 1
+          fi
+          echo "운영 브랜치(production) 확인 완료"
+
+      - name: 필수 GitHub Secrets 설정 여부 확인
+        env:
+          DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+        run: |
+          missing=""
+          for key in DROPBOX_APP_KEY DROPBOX_REFRESH_TOKEN VITE_FIREBASE_API_KEY VITE_FIREBASE_AUTH_DOMAIN VITE_FIREBASE_PROJECT_ID VITE_FIREBASE_STORAGE_BUCKET VITE_FIREBASE_MESSAGING_SENDER_ID VITE_FIREBASE_APP_ID; do
+            if [ -z "${!key}" ]; then
+              missing="$missing $key"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::GitHub Repository Settings > Secrets and variables > Actions 에 아래 시크릿을 등록하세요:$missing"
+            exit 1
+          fi
+          echo "필수 Secrets 검증 통과"
+
+  release-win:
+    name: Windows (.exe) 빌드 및 Dropbox 배포
+    needs: [guard]
+    if: github.event_name == 'push' || inputs.platform == 'win' || inputs.platform == 'both'
+    runs-on: windows-latest
+    steps:
+      - name: 저장소 체크아웃
+        uses: actions/checkout@v4
+
+      - name: Node.js 22 설정
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: 의존성 설치
+        run: npm ci
+
+      - name: Windows 빌드 · Dropbox 업로드 · 검증
+        env:
+          CI: 'true'
+          DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+          DROPBOX_DEPLOY_FOLDER: ${{ secrets.DROPBOX_DEPLOY_FOLDER }}
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          VITE_ENABLE_LOCAL_AUTH_BYPASS: 'false'
+        run: node scripts/release-dropbox.mjs --win
+
+  release-mac:
+    name: macOS (.dmg / .zip) 빌드 및 Dropbox 배포
+    needs: [guard, release-win]
+    # release-win 완료 후 순차 실행하여 dropbox-latest.json 동시 덮어쓰기 충돌을 원천 차단
+    if: >
+      always() &&
+      !cancelled() &&
+      needs.guard.result == 'success' &&
+      (needs.release-win.result == 'success' || needs.release-win.result == 'skipped') &&
+      (github.event_name == 'push' || inputs.platform == 'mac' || inputs.platform == 'both')
+    runs-on: macos-latest
+    steps:
+      - name: 저장소 체크아웃
+        uses: actions/checkout@v4
+
+      - name: Node.js 22 설정
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: 의존성 설치
+        run: npm ci
+
+      - name: macOS 빌드 · Dropbox 업로드 · 검증
+        env:
+          CI: 'true'
+          DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+          DROPBOX_DEPLOY_FOLDER: ${{ secrets.DROPBOX_DEPLOY_FOLDER }}
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          VITE_ENABLE_LOCAL_AUTH_BYPASS: 'false'
+        run: node scripts/release-dropbox.mjs --mac
