@@ -66,7 +66,7 @@ exports.createTemple = adminCall(async (data, temples, actor) => {
   await temples.firestore.runTransaction(async (tx) => {
     const current = (await tx.get(ref)).data();
     if (!current) {
-      tx.create(ref, { templeName, kind: 'temple', createdAt: FieldValue.serverTimestamp() });
+      tx.create(ref, { templeName, kind: 'temple', features: { electronicLabel: false }, createdAt: FieldValue.serverTimestamp() });
     } else if (current.kind !== 'temple' || current.templeName !== templeName) {
       throw new HttpsError('already-exists', '다른 사찰 등록에 사용된 요청 번호입니다.');
     } else if (current.templeDeletedAt) {
@@ -255,11 +255,22 @@ exports.listTemples = adminCall(async (_, temples) => {
       return {
         id: doc.id,
         name: templeLabel(data, doc.id),
+        electronicLabel: data.features?.electronicLabel === true,
         solapiBalance: typeof balance === 'number' ? balance : null,
         accounts: (accountsByTemple.get(doc.id) || []).sort((a, b) => a.loginId.localeCompare(b.loginId)),
       };
     }).sort((a, b) => a.name.localeCompare(b.name, 'ko')),
   };
+});
+
+exports.setTempleElectronicLabel = adminCall(async (data, temples) => {
+  const ref = temples.doc(requireId(data?.templeId));
+  if (typeof data.enabled !== 'boolean') throw new HttpsError('invalid-argument', '사용 여부를 확인해 주세요.');
+  await temples.firestore.runTransaction(async (tx) => {
+    const temple = (await tx.get(ref)).data();
+    if (!isTemple(temple)) throw new HttpsError('not-found', '사찰을 찾을 수 없습니다.');
+    tx.update(ref, { features: { ...temple.features, electronicLabel: data.enabled } });
+  });
 });
 
 exports.deleteTempleAccount = adminCall(async (data, temples) => {

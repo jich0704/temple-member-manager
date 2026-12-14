@@ -19,7 +19,7 @@ interface Props {
   hasMembers: boolean;
   onOpenSolapiSetup: () => void;
   onOpenSmsHistory: () => void;
-  onOpenLabels: () => void;
+  onOpenLabels?: () => void;
   solapiBalance?: number | null;
   onMdbSynced: (options?: { clear?: boolean }) => void | Promise<void>;
   updateCheck: UpdateCheck;
@@ -52,6 +52,12 @@ const fontSizeOptions = [
 const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onOpenSmsHistory, onOpenLabels, solapiBalance, onMdbSynced, updateCheck, onRestored, onUploadExcel, onExportExcel, locations = [], account, onLogout }: Props) => {
   const [isColorModalOpen, setIsColorModalOpen] = useState(false);
   const [labelSettings, setLabelSettings] = useState(false);
+  useEffect(() => {
+    if (!onOpenLabels) {
+      setLabelSettings(false);
+      setDesignOpen(false);
+    }
+  }, [onOpenLabels]);
   const [designOpen, setDesignOpen] = useState(false);
   const [isFontModalOpen, setIsFontModalOpen] = useState(false);
   const [isAutoSmsModalOpen, setIsAutoSmsModalOpen] = useState(false);
@@ -359,7 +365,7 @@ const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onO
           </div>
         </div>
 
-        <div className="flex flex-col gap-1.5">
+        {onOpenLabels && <div className="flex flex-col gap-1.5">
           <span className="text-xs font-bold text-blue-700 px-1">전자라벨</span>
           <div className="flex items-center bg-blue-50 border border-blue-200 rounded-lg shadow-sm p-1">
             <button
@@ -380,12 +386,12 @@ const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onO
               <Settings2 className="size-4" />
             </button>
           </div>
-        </div>
+        </div>}
 
       </div>
 
-      {labelSettings && <LabelSettings onClose={() => setLabelSettings(false)} />}
-      {designOpen && <LabelDesigner onClose={() => setDesignOpen(false)} />}
+      {onOpenLabels && labelSettings && <LabelSettings onClose={() => setLabelSettings(false)} />}
+      {onOpenLabels && designOpen && <LabelDesigner onClose={() => setDesignOpen(false)} />}
       {isColorModalOpen && (
         <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-in fade-in duration-200">
           <div className="bg-white rounded-2xl shadow-xl w-full max-w-md overflow-hidden animate-in zoom-in-95 duration-200">

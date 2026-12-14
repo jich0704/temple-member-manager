@@ -316,9 +316,56 @@ export async function logoutTempleAccount(): Promise<void> {
   }
 }
 
+export function watchLabelAccess(account: TempleAccount, apply: (enabled: boolean) => void): Unsubscribe {
+  let disposed = false;
+  let version = 0;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  const templeId = account.templeId;
+  if (!window.api) return () => {};
+  if (account.isLocalMode || !templeId || !db) {
+    void window.api.electronicLabelEnabled().then(value => {
+      if (!disposed) apply(value);
+    }).catch(() => {});
+    return () => { disposed = true; };
+  }
+
+  let previous: boolean | undefined;
+  const update = async (enabled: boolean) => {
+    if (disposed) return;
+    const current = ++version;
+    clearTimeout(retry);
+    if (!enabled) apply(false);
+    try {
+      const token = enabled ? await auth?.currentUser?.getIdToken() : null;
+      if (disposed || current !== version) return;
+      const verified = await window.api.refreshLabelAccess(token ?? null);
+      if (disposed || current !== version) return;
+      apply(verified);
+      if (verified === enabled) return;
+    } catch {
+      if (disposed || current !== version) return;
+    }
+    retry = setTimeout(() => void update(enabled), 10000);
+  };
+  const unsubscribe = onSnapshot(doc(db, 'temples', templeId), { includeMetadataChanges: true }, snapshot => {
+    if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) return;
+    const data = snapshot.data();
+    const enabled = !data?.templeDeletedAt && data?.features?.electronicLabel === true;
+    if (previous === enabled) return;
+    previous = enabled;
+    void update(enabled);
+  }, () => void update(false));
+  return () => {
+    disposed = true;
+    clearTimeout(retry);
+    unsubscribe();
+  };
+}
+
 export interface ManagedTemple {
   id: string;
   name: string;
+  electronicLabel: boolean;
   solapiBalance: number | null;
   accounts: {
     uid: string;
@@ -341,6 +388,8 @@ export const createTempleAccount = (input: { templeId: string; loginId: string; 
   callAdmin('createTempleAccount', input);
 export const deleteTempleAccount = (uid: string) => callAdmin('deleteTempleAccount', { uid });
 export const deleteTemple = (templeId: string) => callAdmin('deleteTemple', { templeId });
+export const setTempleElectronicLabel = (templeId: string, enabled: boolean) =>
+  callAdmin('setTempleElectronicLabel', { templeId, enabled });
 
 export type SolapiSettings = Pick<Settings, 'solapiApiKey' | 'solapiApiSecret' | 'solapiSenderNumber'>;
 

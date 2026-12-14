@@ -23,7 +23,10 @@ async function verifyAccount({ uid, templeId, token, local }, { projectId, allow
   }
   const temple = uid === templeId ? profile : await getProfile(templeId);
   if (!temple || temple.templeDeletedAt) throw new Error('삭제된 사찰입니다.');
-  return { templeId, name: temple.templeName?.stringValue || templeId, local: false };
+  return {
+    templeId, name: temple.templeName?.stringValue || templeId, local: false,
+    electronicLabel: temple.features?.mapValue?.fields?.electronicLabel?.booleanValue === true,
+  };
 }
 
 function registerTempleSessions({ ipcMain, root, verify, choose, initialize, mount, trusted }) {
@@ -42,7 +45,7 @@ function registerTempleSessions({ ipcMain, root, verify, choose, initialize, mou
   ipcMain.handle('open-temple', async (event, id, credentials) => {
     if (!trusted(event) || !id) throw new Error('앱에서 다시 로그인해 주세요.');
     close();
-    const session = { id, sender: event.sender, channels: [] };
+    const session = { id, sender: event.sender, channels: new Set() };
     active = session;
     try {
       const account = await verify(credentials);
@@ -58,6 +61,11 @@ function registerTempleSessions({ ipcMain, root, verify, choose, initialize, mou
       const directory = prepareStorage(root, templeId, local, choice, initialize);
       const scopedIpc = {
         sessionId: id,
+        electronicLabel: account.electronicLabel === true,
+        onLabelChange(callback) { session.changeLabels = callback; },
+        removeHandler(channel) {
+          if (active === session && session.channels.delete(channel)) ipcMain.removeHandler(channel);
+        },
         handle(channel, handler) {
           ipcMain.handle(channel, (request, lease, ...args) => {
             if (active !== session || request.sender !== session.sender || lease !== id || !trusted(request)) {
@@ -65,9 +73,23 @@ function registerTempleSessions({ ipcMain, root, verify, choose, initialize, mou
             }
             return handler(request, ...args);
           });
-          session.channels.push(channel);
+          session.channels.add(channel);
         },
       };
+      scopedIpc.handle('electronic-label-enabled', () => scopedIpc.electronicLabel);
+      let version = 0;
+      scopedIpc.handle('refresh-label-access', async (_, token) => {
+        const current = ++version;
+        // A renderer may disable access, but only a fresh server check can enable it.
+        const checked = token ? await verify({ uid: credentials.uid, templeId, local, token }) : null;
+        if (session !== active || current !== version) return false;
+        const enabled = checked?.templeId === templeId && checked.electronicLabel === true;
+        if (enabled !== scopedIpc.electronicLabel) {
+          session.changeLabels(enabled);
+          scopedIpc.electronicLabel = enabled;
+        }
+        return enabled;
+      });
       session.dispose = mount(scopedIpc, directory);
       return true;
     } catch (error) {

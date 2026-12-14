@@ -24,6 +24,7 @@ import {
   saveTempleSolapi,
   saveTempleSolapiBalance,
   watchTempleSolapi,
+  watchLabelAccess,
   type TempleSolapi,
   logTempleError,
   type TempleAccount,
@@ -51,7 +52,15 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
   );
   
   const [labelView, setLabelView] = useState<LabelItem | 'list' | null>(null);
-  const labels = useLabelBindings(members);
+  const [labelsEnabled, setLabelsEnabled] = useState(false);
+  useEffect(() => {
+    if (!account) return;
+    return watchLabelAccess(account, enabled => {
+      setLabelsEnabled(enabled);
+      if (!enabled) setLabelView(null);
+    });
+  }, [account]);
+  const labels = useLabelBindings(members, labelsEnabled);
   const { sendSMS, isSending } = useSMS();
   const [modalState, setModalState] = useState<{ isOpen: boolean; title: string; message: string; isAlert: boolean; onConfirm: () => void } | null>(null);
   const [localBalance, setLocalBalance] = useState<number | null>(null);
@@ -410,7 +419,7 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
             </div>
           )}
           <Header
-            onOpenLabels={() => setLabelView('list')}
+            onOpenLabels={labelsEnabled ? () => setLabelView('list') : undefined}
             settings={settings}
             onUpdateSettings={handleSaveAndSyncSettings}
             hasMembers={visibleLocations.length > 0 || members.length > 0}
@@ -517,7 +526,7 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
           <div className="h-full bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden flex flex-col w-full min-w-0">
             <MemberTable
               labelItems={labels.items}
-              onOpenLabel={setLabelView}
+              onOpenLabel={labelsEnabled ? setLabelView : undefined}
               members={members}
               totalCount={totalCount}
               totalPages={totalPages}

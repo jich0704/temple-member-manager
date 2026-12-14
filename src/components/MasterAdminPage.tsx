@@ -7,13 +7,14 @@ import {
   deleteTemple,
   deleteTempleAccount,
   listTemples,
+  setTempleElectronicLabel,
   type ManagedTemple,
   type TempleAccount,
 } from '../service/firebaseSyncService';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 
-const firebaseActions = { listTemples, createTemple, createTempleAccount, deleteTemple, deleteTempleAccount };
+const firebaseActions = { listTemples, setTempleElectronicLabel, createTemple, createTempleAccount, deleteTemple, deleteTempleAccount };
 
 export type TempleAdminActions = typeof firebaseActions;
 
@@ -88,6 +89,23 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
     void refresh();
     return () => { refreshVersion.current++; };
   }, [refresh]);
+
+  const toggleLabels = async (temple: ManagedTemple) => {
+    if (changesLocked || submitting.current) return;
+    submitting.current = true;
+    setSaving(true);
+    setDeleteError('');
+    try {
+      await actions.setTempleElectronicLabel(temple.id, !temple.electronicLabel);
+      setTemples(current => current.map(t => t.id === temple.id
+        ? { ...t, electronicLabel: !temple.electronicLabel } : t));
+    } catch (error) {
+      await refresh(errorMessage(error, '전자라벨 설정을 저장하지 못했습니다.'));
+    } finally {
+      submitting.current = false;
+      setSaving(false);
+    }
+  };
 
   const openAction = (next: Action) => {
     if (changesLocked) return;
@@ -209,7 +227,8 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
           </p>
         )}
 
-        <div className="space-y-4" aria-busy={loading}>
+
+        <div className="space-y-4" aria-busy={loading || saving}>
           {temples.map((temple) => (
             <section key={temple.id} className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
               <div className="flex flex-wrap items-start justify-between gap-4 px-5 py-4">
@@ -224,7 +243,17 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
                     </span>
                   </p>
                 </div>
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button type="button" role="switch" aria-label={temple.name + ' 전자라벨'}
+                    aria-checked={temple.electronicLabel === true} disabled={changesLocked}
+                    onClick={() => void toggleLabels(temple)}
+                    className="mr-2 flex h-8 items-center gap-2 text-sm font-medium disabled:opacity-50">
+                    전자라벨
+                    <span className={`flex h-5 w-9 items-center rounded-full p-0.5 ${temple.electronicLabel ? 'bg-emerald-700' : 'bg-slate-400'}`}>
+                      <span className={`size-4 rounded-full bg-white shadow-sm transition-transform ${temple.electronicLabel ? 'translate-x-4' : ''}`} />
+                    </span>
+                    {temple.electronicLabel ? '켜짐' : '꺼짐'}
+                  </button>
                   <Button variant="outline" size="sm" disabled={changesLocked} onClick={() => openAction({ kind: 'add-account', temple })}>
                     <Plus /> 계정 추가
                   </Button>

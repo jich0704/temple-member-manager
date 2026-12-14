@@ -11,6 +11,8 @@ async function invoke(channel, ...args) {
 }
 
 contextBridge.exposeInMainWorld('api', {
+  electronicLabelEnabled: () => invoke('electronic-label-enabled'),
+  refreshLabelAccess: token => invoke('refresh-label-access', token),
   labelConfig: () => invoke('label-config'),
   getLabelDesign: () => invoke('label-design'),
   saveLabelDesign: (design,template) => invoke('save-label-design',design,template),

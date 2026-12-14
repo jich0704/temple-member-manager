@@ -77,6 +77,8 @@ export interface MdbSyncResult {
 declare global {
   interface Window {
     api: {
+      electronicLabelEnabled: () => Promise<boolean>;
+      refreshLabelAccess: (token: string | null) => Promise<boolean>;
       labelConfig: () => Promise<LabelConnection>;
       getLabelDesign: () => Promise<import('./types/label').LabelDesign | null>;
       saveLabelDesign: (design: import('./types/label').LabelDesign, template: LabelConfig) => Promise<void>;

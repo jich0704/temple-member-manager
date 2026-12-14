@@ -121,6 +121,22 @@ test('all administrative calls require a boolean master claim and old calls stay
   assert.deepEqual(users, {});
 });
 
+test('labels default off, are scoped to one temple and preserve other features', async () => {
+  const { call, docs } = fixture({
+    group: { ...temple, features: { other: true } }, legacy: { loginId: 'old' },
+    child: { templeId: 'group', loginId: 'child' }, deleted: { templeDeletedAt: timestamp },
+  });
+  const flags = async () => Object.fromEntries((await call('listTemples')).temples.map(t => [t.id, t.electronicLabel]));
+  const set = (templeId, enabled) => call('setTempleElectronicLabel', { templeId, enabled });
+  assert.deepEqual(await flags(), { group: false, legacy: false });
+  for (const id of ['child', 'deleted', 'missing']) await assert.rejects(set(id, true), { code: 'not-found' });
+  await assert.rejects(set('group', 'true'), { code: 'invalid-argument' });
+  await set('group', true);
+  assert.deepEqual(await flags(), { group: true, legacy: false });
+  await set('group', false);
+  assert.deepEqual(docs.group.features, { other: true, electronicLabel: false });
+});
+
 test('request ID makes retries safe without conflating distinct same-name temples', async () => {
   const { call, docs } = fixture({});
   const request = { templeName: ' 가람사 ', requestId: randomUUID() };
@@ -134,6 +150,7 @@ test('request ID makes retries safe without conflating distinct same-name temple
   await call('createTemple', { templeName: '가람사' }); // Older clients have no request ID.
   const { temples } = await call('listTemples');
   assert.deepEqual(temples.map(t => t.name), ['가람사', '가람사', '가람사']);
+  assert.ok(temples.every(t => t.electronicLabel === false));
   assert.equal(new Set(temples.map(t => t.id)).size, 3);
   const [templeId] = Object.keys(first);
   await call('deleteTemple', { templeId });
@@ -197,7 +214,7 @@ test('new account is linked once and blocks temple deletion, master cannot be re
   assert.equal(users[uid].displayName, temple.templeName);
   assert.equal(docs[uid].templeId, input.templeId);
   assert.deepEqual((await call('listTemples')).temples, [{
-    id: 'group', name: temple.templeName, solapiBalance: null,
+    id: 'group', name: temple.templeName, electronicLabel: false, solapiBalance: null,
     accounts: [{ uid, loginId: input.loginId, isActive: true, creationPending: false, deletionPending: false }],
   }]);
   await assert.rejects(call('createTempleAccount', input), { code: 'already-exists' });

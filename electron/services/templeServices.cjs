@@ -80,7 +80,30 @@ function mountTemple(ipc, cwd) {
     };
     stopMdb = setupMdbService(ipc, repository, settings, app, restoreSafety, update);
     const canSend = () => stopMdb.canSend();
-    stopLabels = setupLabelService(ipc, repository, canSend, new Store({ name: 'labels', cwd }));
+    const labelChannels = new Set();
+    const labelIpc = {
+      handle(channel, handler) {
+        ipc.handle(channel, handler);
+        labelChannels.add(channel);
+      },
+    };
+    function changeLabels(enabled) {
+      if (!enabled) {
+        for (const channel of labelChannels) ipc.removeHandler(channel);
+        labelChannels.clear();
+        stopLabels?.();
+        stopLabels = undefined;
+      } else if (!stopLabels) {
+        try {
+          stopLabels = setupLabelService(labelIpc, repository, canSend, new Store({ name: 'labels', cwd }));
+        } catch (error) {
+          changeLabels(false);
+          throw error;
+        }
+      }
+    }
+    ipc.onLabelChange?.(changeLabels);
+    changeLabels(ipc.electronicLabel === true);
     const sms = setupSmsService(ipc, getSession, scopedApp, validateTargets, canSend);
     stopSms = setupAutoSmsService(ipc, store, getSession, scopedApp, sms.saveSmsHistory, repository,
       sms.getSendOutcome, sms.getFailedTargetsFromError, canSend, stopMdb.restorePending, update.pending);

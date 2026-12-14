@@ -297,14 +297,18 @@ test('window bounds can be restored before login without exposing or changing ac
 
 test('Firestore profile must belong to the verified account and requested temple', async () => {
   const token = 'x.' + Buffer.from(JSON.stringify({ sub: 'user', aud: 'test' })).toString('base64url') + '.x';
-  const creds = { uid: 'user', templeId: 'a', token };
+  const creds = { uid: 'user', templeId: 'a', token, electronicLabel: true };
+  const parent = { templeName: { stringValue: 'A' } };
   const options = { projectId: 'test', fetch: async (url, init) => {
     assert.equal(init.headers.Authorization, 'Bearer ' + token);
     const fields = url.endsWith('/user') ? { isActive: { booleanValue: true }, templeId: { stringValue: 'a' } }
-      : { templeName: { stringValue: 'A' } };
+      : parent;
     return { ok: true, json: async () => ({ fields }) };
   } };
   assert.equal((await verifyAccount(creds, options)).name, 'A');
+  assert.equal((await verifyAccount(creds, options)).electronicLabel, false);
+  parent.features = { mapValue: { fields: { electronicLabel: { booleanValue: true } } } };
+  assert.equal((await verifyAccount(creds, options)).electronicLabel, true);
   for (const patch of [{ uid: 'other' }, { templeId: 'b' }, { local: true }]) {
     await assert.rejects(verifyAccount({ ...creds, ...patch }, options));
   }
@@ -377,6 +381,55 @@ test('preload discards delayed replies and events after switching accounts', asy
   stopA();
   stopB();
   assert.equal(ipc.listenerCount('mdb-sync-status'), 0);
+});
+
+test('live parent flags ignore cache, duplicate snapshots and a late enable after disable', async () => {
+  const ts = require('typescript');
+  const source = fs.readFileSync(path.join(__dirname, '../src/service/firebaseSyncService.ts'), 'utf8');
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  });
+  let publish, finish;
+  const deps = {
+    'firebase/auth': {}, 'firebase/functions': {},
+    './firebaseConfig': { db: {}, auth: { currentUser: { getIdToken: async () => 'token' } } },
+    'firebase/firestore': {
+      doc: (_, collection, id) => collection + '/' + id,
+      onSnapshot(ref, _, callback) {
+        assert.equal(ref, 'temples/parent');
+        publish = (enabled, fromCache = false) => callback({
+          metadata: { fromCache }, data: () => ({ features: { electronicLabel: enabled } }),
+        });
+        return () => { publish = null; };
+      },
+    },
+  };
+  const service = {};
+  const api = { refreshLabelAccess: token => token ? new Promise(resolve => { finish = resolve; }) : false };
+  vm.compileFunction(outputText, ['require', 'exports', 'window'])(name => deps[name], service, { api });
+  const states = [];
+  const stop = service.watchLabelAccess({ uid: 'child', templeId: 'parent' }, value => states.push(value));
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  publish(true, true);
+  await tick();
+  assert.equal(finish, undefined);
+  publish(true);
+  await tick();
+  publish(false);
+  finish(true);
+  await tick();
+  assert.equal(states.includes(true), false);
+  publish(true);
+  await tick();
+  finish(true);
+  await tick();
+  assert.equal(states.at(-1), true);
+  const last = finish;
+  publish(true);
+  await tick();
+  assert.equal(last, finish);
+  stop();
+  assert.equal(publish, null);
 });
 
 test('temporary profile failure allows verification retry with the same Firebase UID', async () => {

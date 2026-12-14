@@ -86,7 +86,10 @@ async function smoke() {
         },
       }, dir);
     },
-    verify: creds => verifyAccount(creds, { allowLocal: true }),
+    verify: async creds => ({
+      ...await verifyAccount(creds, { allowLocal: true }),
+      electronicLabel: creds.uid === 'local-예시사 (시연)',
+    }),
     trusted: event => event.sender === win.webContents && event.senderFrame === event.sender.mainFrame,
   });
   const run = code => win.webContents.executeJavaScript(code);
@@ -344,6 +347,12 @@ async function smoke() {
     assert.equal((await binding()).deviceId, '00.99.33.36');
     assert.equal((await binding()).changed, false);
     assert.equal((await binding()).name, '이서준');
+    const lease = await run('api.sessionId()');
+    assert.equal(await run('api.refreshLabelAccess(null)'), false);
+    assert.equal(await run('api.labelConfig().then(() => true, () => false)'), false);
+    assert.equal(await run('api.refreshLabelAccess("test")'), true);
+    assert.equal(await run('api.sessionId()'), lease);
+    assert.equal((await run('api.listLabelBindings()')).length, 4);
     // Largest supported font and smallest desktop window. No credentials or SMS requests.
     await run('api.saveSettings({ menuFontSize:20, memberListFontSize:20 })');
     await logout();
@@ -477,6 +486,16 @@ async function smoke() {
     console.log('PASS desktop: restore empty state, cross-account replay rejection, cancel, 8 -> 12, SMS off, re-login and 12 -> 8 with all original fields');
   }
   try {
+    await win.loadURL(url + '?preview=admin');
+    const toggle = '[role="switch"][aria-label="연화사 전자라벨"]';
+    await waitFor(toggle + '[aria-checked="false"]');
+    await run(`document.querySelector('${toggle}').click()`);
+    await waitFor(toggle + '[aria-checked="true"]');
+    await waitFor('[role="switch"][aria-label="보현사 전자라벨"][aria-checked="false"]');
+    await capture('admin-label-switch', process.env.TEMPLE_ADMIN_CAPTURE || captureDir);
+    await run(`document.querySelector('${toggle}').click()`);
+    await waitFor(toggle + '[aria-checked="false"]');
+    console.log('PASS desktop: admin toggles labels for one temple only');
     await win.loadURL(url);
     await login('testA');
     const firstLease = await run('api.sessionId()');
@@ -489,6 +508,9 @@ async function smoke() {
     await run('api.saveAutoSmsConfig({enabled:false,time:"09:45",rules:[]})');
     await run('document.querySelector(\'button[title="로그아웃"]\').click()');
     await login('testB');
+    assert.equal(await run('api.electronicLabelEnabled()'), false);
+    assert.equal(await run('document.body.innerText.includes("전자라벨")'), false);
+    assert.equal(await run('api.labelConfig().then(() => true, () => false)'), false);
     assert.notEqual(await run('api.sessionId()'), firstLease);
     assert.equal((await run('api.loadMembers()')).length, 0);
     assert.equal(await run('api.getAutoSmsConfig()'), null);

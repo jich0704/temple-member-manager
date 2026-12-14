@@ -30,9 +30,14 @@ import type { Member, Settings } from '../types/member';
 import { labelLamp, type LabelItem } from '../types/label';
 
 // 표시 열이나 글자 크기가 달라져도 행별 작업은 오른쪽에 같은 너비로 고정한다.
-const actionWidths = [140, 64, 64];
-const actionsWidth = actionWidths.reduce((sum, width) => sum + width, 0);
-const actionsStyle = { gridTemplateColumns: actionWidths.map(width => `${width}px`).join(' ') };
+function actionLayout(widths: number[]) {
+  return {
+    actionsWidth: widths.reduce((sum, width) => sum + width, 0),
+    actionsStyle: { gridTemplateColumns: widths.map(width => `${width}px`).join(' ') },
+  };
+}
+const standardLayout = actionLayout([64, 64]);
+const labelLayout = actionLayout([140, 64, 64]);
 
 function displayValue(member: Member, header: string) {
   return (header === '인등번호' ? labelLamp(member) : member[header]) || '-';
@@ -55,7 +60,7 @@ interface Props {
   onDeleteMembers: (members: Member[]) => void;
   onSendSelected?: (members: Member[]) => void;
   labelItems: Map<number, LabelItem>;
-  onOpenLabel: (item: LabelItem) => void;
+  onOpenLabel?: (item: LabelItem) => void;
   settings: Settings;
 }
 
@@ -148,6 +153,7 @@ const MemberTable = ({
   );
   const memberListFontSize = settings.memberListFontSize ?? 14;
 
+  const { actionsWidth, actionsStyle } = onOpenLabel ? labelLayout : standardLayout;
   const tableGridStyle = useMemo(() => {
     const getTextUnits = (value: unknown) => {
       const text = String(value || '-');
@@ -179,7 +185,7 @@ const MemberTable = ({
         720
       ),
     };
-  }, [visibleHeaders, paginatedMembers, memberListFontSize]);
+  }, [visibleHeaders, paginatedMembers, memberListFontSize, actionsWidth]);
   const memberListStyle = {
     '--member-list-font-size': `${memberListFontSize}px`,
   } as CSSProperties;
@@ -355,7 +361,7 @@ const MemberTable = ({
             })}
             <div className="flex items-center justify-center text-center text-gray-700">상태</div>
             <div className="sticky right-0 z-[1] grid bg-gray-50 text-center text-gray-700" style={actionsStyle}>
-              <div className="flex items-center justify-center">전자라벨</div>
+              {onOpenLabel && <div className="flex items-center justify-center">전자라벨</div>}
               <div className="flex items-center justify-center">SMS</div>
               <div className="flex items-center justify-center">삭제</div>
             </div>
@@ -409,9 +415,9 @@ const MemberTable = ({
                   </div>
 
                   <div className={`sticky right-0 z-[1] grid place-items-center group-hover:bg-blue-50 ${isSelected ? 'bg-blue-50' : 'bg-white'}`} style={actionsStyle}>
-                    <div className="flex items-center justify-center place-self-stretch bg-blue-50/40">
+                    {onOpenLabel && <div className="flex items-center justify-center place-self-stretch bg-blue-50/40">
                       <LabelButton item={m.index == null ? undefined : labelItems.get(m.index)} onOpen={onOpenLabel} />
-                    </div>
+                    </div>}
                     <Button
                       size="icon"
                       variant="ghost"

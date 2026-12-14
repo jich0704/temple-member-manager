@@ -5,14 +5,17 @@ import { labelLamp, type LabelItem } from '../types/label';
 const empty = new Map<number, LabelItem>();
 
 // 회원 JSON, 문자 발송 대상, 엑셀 백업에 라벨 속성이 섞이지 않도록 별도로 읽는다.
-export function useLabelBindings(members: Member[]) {
+export function useLabelBindings(members: Member[], enabled: boolean) {
   const [revision, setRevision] = useState(0);
   const [page, setPage] = useState<{
     source: Member[]; revision: number; items: Map<number, LabelItem>; failure?: 'lookup' | 'roster';
   }>();
 
   useEffect(() => {
-    if (!members.length) return;
+    if (!enabled || !members.length) {
+      setPage(undefined);
+      return;
+    }
     let cancelled = false;
     const visible = new Map(members.map(member => [member.index, member]));
     const ids = members.flatMap(m => m.index == null ? [] : [m.index]);
@@ -39,7 +42,7 @@ export function useLabelBindings(members: Member[]) {
     }
     void load();
     return () => { cancelled = true; };
-  }, [members, revision]);
+  }, [enabled, members, revision]);
 
   const current = page?.source === members && page.revision === revision ? page : undefined;
   return { items: current?.items ?? empty, failure: current?.failure, refresh: () => setRevision(n => n + 1) };
