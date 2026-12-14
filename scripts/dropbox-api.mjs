@@ -144,7 +144,19 @@ export async function ensureFolderExists(accessToken, folderPath) {
 
 export async function pathExists(accessToken, dropboxPath) {
   const res = await dropboxRpc(accessToken, 'files/get_metadata', { path: dropboxPath });
-  return res.ok;
+  if (res.ok) return true;
+  const error = res.json?.error;
+  if (res.status === 409 && error?.['.tag'] === 'path' && error.path?.['.tag'] === 'not_found') {
+    return false;
+  }
+  throw new Error(`Dropbox 파일 존재 여부를 확인하지 못했습니다 (HTTP ${res.status}). 기존 파일을 유지합니다.`);
+}
+
+export async function ensureUpdateManifest(accessToken, dropboxPath) {
+  if (await pathExists(accessToken, dropboxPath)) return false;
+  // Another release may have created the file since the metadata check.
+  await uploadSmallFile(accessToken, dropboxPath, '{}\n', { createOnly: true });
+  return true;
 }
 
 export async function listFolderEntries(accessToken, folderPath) {
@@ -283,16 +295,23 @@ export async function downloadSmallJson(accessToken, dropboxPath) {
       'Dropbox-API-Arg': dropboxApiArg({ path: dropboxPath }),
     },
   });
-  if (!res.ok) return {};
-  try {
-    const parsed = JSON.parse(await res.text());
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
+  if (res.status !== 200) {
+    throw new Error(`기존 업데이트 정보를 읽지 못했습니다 (HTTP ${res.status}). 덮어쓰기를 중단합니다.`);
   }
+  const text = await res.text();
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error('기존 업데이트 정보의 JSON을 해석하지 못해 덮어쓰기를 중단합니다.');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('기존 업데이트 정보가 JSON 객체가 아니어서 덮어쓰기를 중단합니다.');
+  }
+  return parsed;
 }
 
-export async function uploadSmallFile(accessToken, dropboxPath, bufferOrString) {
+export async function uploadSmallFile(accessToken, dropboxPath, bufferOrString, { createOnly = false } = {}) {
   const body = Buffer.isBuffer(bufferOrString) ? bufferOrString : Buffer.from(bufferOrString, 'utf8');
   const res = await fetch('https://content.dropboxapi.com/2/files/upload', {
     method: 'POST',
@@ -301,7 +320,7 @@ export async function uploadSmallFile(accessToken, dropboxPath, bufferOrString) 
       'Content-Type': 'application/octet-stream',
       'Dropbox-API-Arg': dropboxApiArg({
         path: dropboxPath,
-        mode: 'overwrite',
+        mode: createOnly ? 'add' : 'overwrite',
         autorename: false,
         mute: true,
       }),

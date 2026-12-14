@@ -1,6 +1,19 @@
-import type { Member, SendSMSPayload, SendSMSResponse, Settings } from './types/member';
+import type { Member, SendSMSPayload, SendSMSResponse, Settings, SmsHistoryItem } from './types/member';
+import type { LabelItem } from './types/label';
 
 export {};
+
+export interface RosterSummary {
+  count: number;
+  source: 'mdb' | 'excel' | 'mixed' | 'other';
+  names: string[];
+}
+
+export interface RestorePreview {
+  current: RosterSummary;
+  previous: (RosterSummary & { savedAt: string | null }) | null;
+  token: string | null;
+}
 
 export interface MdbSyncConfig {
   filePath?: string;
@@ -13,12 +26,24 @@ export interface MdbSyncConfig {
 }
 
 export interface MdbSyncStatus {
+  autoChanged?: boolean;
+  canSend?: boolean;
   state: 'idle' | 'syncing' | 'error';
   message: string;
   syncedAt?: string;
   rowCount?: number;
   elapsedMs?: number;
   error?: string;
+}
+
+export interface UpdateCheckResult {
+  state: 'none' | 'checking' | 'waiting' | 'done';
+  message: string;
+  corrected: number;
+  backup: boolean;
+  checkedAt?: string;
+  autoPaused?: boolean;
+  needsConnection?: boolean;
 }
 
 export interface MdbConnectionResult {
@@ -30,6 +55,7 @@ export interface MdbConnectionResult {
 }
 
 export interface MdbSyncResult {
+  warning?: string;
   ok: boolean;
   rowCount?: number;
   sourceRows?: number;
@@ -51,9 +77,16 @@ export interface MdbSyncResult {
 declare global {
   interface Window {
     api: {
-      addMembers: (data: Member[] | { data: Member[]; mode: 'append' | 'overwrite' }) => Promise<void>;
-      deleteMembers: (data: Array<Member | string | number>) => Promise<Member[]>;
+      sessionId: () => string | undefined;
+      openTemple: (account: { uid: string; templeId?: string; token?: string; local?: boolean }) => Promise<boolean>;
+      closeTemple: () => Promise<void>;
+      addMembers: (data: Member[] | { data: Member[]; mode: 'append' }) => Promise<void>;
+      deleteMembers: (data: Member[]) => Promise<Member[]>;
       loadMembers: () => Promise<Member[]>;
+      getLabelsPageState: (memberIds: number[]) => Promise<LabelItem[]>;
+      listLabelBindings: () => Promise<LabelItem[]>;
+      saveLabelBinding: (binding: { token: string; deviceId: string }) => Promise<LabelItem>;
+      unlinkLabelBinding: (binding: { token: string }) => Promise<boolean>;
       getMembersPage: (options: {
         page?: number;
         limit?: number;
@@ -73,24 +106,39 @@ declare global {
         oneMonth: number;
       }>>;
       sendSMS: (payload: SendSMSPayload) => Promise<SendSMSResponse>;
-      getSolapiBalance: (keys: { apiKey: string; apiSecret: string }) => Promise<{ success: boolean; balance?: any; error?: string }>;
+      getSolapiBalance: (keys: { apiKey: string; apiSecret: string }) => Promise<{ success: boolean; balance?: number | { balance?: number; point?: number }; error?: string }>;
       openExternal: (url: string) => Promise<boolean>;
       loadSettings: () => Promise<Settings>;
       setSolapiSession: (credentials: Pick<Settings, 'solapiApiKey' | 'solapiApiSecret' | 'solapiSenderNumber'> | null) => Promise<void>;
       saveSettings: (settings: Settings) => Promise<void>;
-      getSmsHistory: () => Promise<any[]>;
+      getSmsHistory(options: { page: number; limit: number; filter: 'all' | 'success' | 'fail' }): Promise<{
+        items: SmsHistoryItem[]; totalCount: number; page: number;
+      }>;
+      getSmsHistory(options: { latest: Partial<Member>[] }): Promise<Array<string | null>>;
+      onHistoryWriteFailed: (callback: () => void) => () => void;
       clearSmsHistory: () => Promise<boolean>;
-      getAutoSmsConfig: () => Promise<any>;
-      saveAutoSmsConfig: (config: any) => Promise<void>;
+      getAutoSmsConfig: () => Promise<import('./components/ui/autoSmsSettingsModal').AutoSmsConfig | null>;
+      saveAutoSmsConfig: (config: import('./components/ui/autoSmsSettingsModal').AutoSmsConfig) => Promise<boolean>;
       selectMdbFile: () => Promise<MdbSyncConfig | null>;
       getMdbConfig: () => Promise<MdbSyncConfig>;
       saveMdbConfig: (config: MdbSyncConfig) => Promise<MdbSyncConfig>;
       testMdbConnection: (config: MdbSyncConfig) => Promise<MdbConnectionResult>;
       syncMdbNow: (config: MdbSyncConfig) => Promise<MdbSyncResult>;
+      getMdbSyncLogs: (options: { page: number; limit: number; type?: 'new' | 'update' | 'delete' }) => Promise<{
+        logs: import('./components/ui/mdbSyncLogsModal').SyncLog[];
+        totalCount: number;
+        totalPages: number;
+        currentPage: number;
+      }>;
+      clearMdbSyncLogs: () => Promise<boolean>;
       getMdbSyncStatus: () => Promise<MdbSyncStatus>;
+      getUpdateCheck: () => Promise<UpdateCheckResult>;
+      retryUpdateCheck: () => Promise<UpdateCheckResult>;
       onMdbSyncStatus: (callback: (status: MdbSyncStatus) => void) => () => void;
-      clearMdbData: () => Promise<{ ok: boolean; error?: string }>;
-      activateExcelSource: () => Promise<{ ok: boolean; error?: string }>;
+      clearMdbData: () => Promise<{ ok: boolean; error?: string; warning?: string }>;
+      activateExcelSource: (members: Member[]) => Promise<{ ok: boolean; error?: string; warning?: string }>;
+      getRestorePreview: () => Promise<RestorePreview>;
+      restorePreviousMembers: (token: string) => Promise<{ ok: boolean; count?: number; error?: string; warning?: string }>;
       getAppVersion: () => Promise<string>;
       getDropboxReleaseInfo?: () => Promise<{
         configured: boolean;

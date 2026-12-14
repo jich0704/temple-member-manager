@@ -1,4 +1,4 @@
-import { AlertTriangle, ChevronDown, ChevronUp, Users, Clock, AlertCircle, CalendarX } from 'lucide-react';
+import { ChevronDown, ChevronUp, Users, Clock, AlertCircle, CalendarX } from 'lucide-react';
 import { useState } from 'react';
 import StatsCard from './statsCard';
 import { Button } from './ui/button';

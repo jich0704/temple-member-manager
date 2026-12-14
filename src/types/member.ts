@@ -25,16 +25,20 @@ export interface SendSMSPayload {
 }
 
 export interface SendSMSResponse {
+  historyWarning?: string;
   success: boolean;
+  deliveryStatus?: 'success' | 'partial' | 'failed' | 'unknown';
   error?: string;
   partial?: boolean;
   successCount?: number;
   failedCount?: number;
   failedTargets?: SmsFailedTarget[];
-  result?: any;
+  result?: unknown;
 }
 
 export interface SmsHistoryTarget {
+  memberIndex?: number;
+  memberKey?: string;
   name: string;
   phone: string;
 }
@@ -44,6 +48,8 @@ export interface SmsFailedTarget {
   error: string;
 }
 
+type SmsCost = { balance?: number | string; point?: number | string };
+
 export interface SmsHistoryItem {
   id: string;
   date: string;
@@ -52,12 +58,12 @@ export interface SmsHistoryItem {
   imageBase64?: string;
   targets: SmsHistoryTarget[];
   success: boolean;
-  deliveryStatus?: 'success' | 'partial' | 'failed';
+  deliveryStatus?: SendSMSResponse['deliveryStatus'];
   successCount?: number;
   failedCount?: number;
   failedTargets?: SmsFailedTarget[];
   errorMsg?: string;
-  result?: any;
+  result?: { cost?: SmsCost; groupInfo?: { cost?: SmsCost } };
 }
 
 export interface Settings {

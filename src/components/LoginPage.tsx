@@ -40,8 +40,8 @@ export const LoginPage = ({ onLoginSuccess, errorMessage: initialErrorMessage }:
       } else {
         setErrorMessage(result.error || '로그인에 실패했습니다.');
       }
-    } catch (err: any) {
-      setErrorMessage(err?.message || '로그인 처리 중 오류가 발생했습니다.');
+    } catch (err) {
+      setErrorMessage(err instanceof Error && err.message ? err.message : '로그인 처리 중 오류가 발생했습니다.');
     } finally {
       setIsSubmitting(false);
     }

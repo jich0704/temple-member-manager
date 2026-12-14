@@ -8,10 +8,10 @@ import {
   computeFileHashAndSize,
   downloadSmallJson,
   ensureFolderExists,
+  ensureUpdateManifest,
   getOrCreatePublicViewLink,
   joinDropboxPath,
   loadDropboxConfig,
-  pathExists,
   pruneOldReleases,
   refreshAccessToken,
   saveDropboxConfig,
@@ -163,9 +163,7 @@ async function main() {
   await ensureFolderExists(accessToken, config.folder);
 
   const manifestDropboxPath = joinDropboxPath(config.folder, 'dropbox-latest.json');
-  if (!(await pathExists(accessToken, manifestDropboxPath))) {
-    await uploadSmallFile(accessToken, manifestDropboxPath, '{}\n');
-  }
+  await ensureUpdateManifest(accessToken, manifestDropboxPath);
   const manifestUrl = await getOrCreatePublicViewLink(accessToken, manifestDropboxPath);
   if (!process.env.CI && manifestUrl !== config.manifestUrl) {
     saveDropboxConfig({ ...config, manifestUrl });

@@ -1,6 +1,12 @@
 import { useState, useMemo, useEffect, useRef, type CSSProperties } from 'react';
 import Header from './components/header';
 import MemberTable from './components/memberTable';
+import { LabelEditor } from './components/ui/labelEditor';
+import { LabelList } from './components/ui/labelList';
+import { useLabelBindings } from './hooks/useLabelBindings';
+import { useUpdateCheck } from './hooks/useUpdateCheck';
+import { UpdateCheckNotice } from './components/ui/updateCheckNotice';
+import type { LabelItem } from './types/label';
 import { ConfirmModal } from './components/ui/confirmModal';
 import { SolapiSetupModal } from './components/ui/solapiSetupModal';
 import { SmsSendModal } from './components/ui/smsSendModal';
@@ -40,10 +46,12 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [searchQuery, setSearchQuery] = useState('');
 
-  const { members, totalCount, totalPages, isLoading, locationStats, handleUpload, handleDeleteMembers, refreshAll, settings: deviceSettings, handleUpdateSettings, handleExportExcel } = useMembers(
+  const { members, memberRevision, totalCount, totalPages, isLoading, locationStats, handleUpload, handleDeleteMembers, refreshAll, settings: deviceSettings, handleUpdateSettings, handleExportExcel } = useMembers(
     activeLocation, activeFilter, page, limit, sortKey, sortDir, searchQuery
   );
   
+  const [labelView, setLabelView] = useState<LabelItem | 'list' | null>(null);
+  const labels = useLabelBindings(members);
   const { sendSMS, isSending } = useSMS();
   const [modalState, setModalState] = useState<{ isOpen: boolean; title: string; message: string; isAlert: boolean; onConfirm: () => void } | null>(null);
   const [localBalance, setLocalBalance] = useState<number | null>(null);
@@ -92,7 +100,10 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
       await handleUpdateSettings(newSettings);
       return;
     }
-    const { solapiApiKey, solapiApiSecret, solapiSenderNumber, ...preferences } = newSettings;
+    const preferences = { ...newSettings };
+    delete preferences.solapiApiKey;
+    delete preferences.solapiApiSecret;
+    delete preferences.solapiSenderNumber;
     await handleUpdateSettings({ ...preferences, ...getSolapiSettings(deviceSettings) });
     await saveCloudSettings(account.uid, { settings: preferences });
   };
@@ -135,12 +146,12 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
     return () => {
       if (unsubscribe) unsubscribe();
     };
-  }, [account?.uid, account?.isLocalMode]);
+  }, [account?.uid, account?.isLocalMode, account?.isMasterAdmin]);
 
   useEffect(() => {
     const credentials = { solapiApiKey, solapiApiSecret, solapiSenderNumber };
-    void window.api?.setSolapiSession?.(credentials);
-    return () => { void window.api?.setSolapiSession?.(null); };
+    void window.api?.setSolapiSession?.(credentials).catch(console.error);
+    return () => { void window.api?.setSolapiSession?.(null).catch(() => {}); };
   }, [solapiApiKey, solapiApiSecret, solapiSenderNumber]);
 
   useEffect(() => {
@@ -184,6 +195,35 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
   const [isSetupModalOpen, setIsSetupModalOpen] = useState(false);
   const [isSendModalOpen, setIsSendModalOpen] = useState(false);
   const [isHistoryModalOpen, setIsHistoryModalOpen] = useState(false);
+  const [historyError, setHistoryError] = useState(false);
+  useEffect(() => window.api?.onHistoryWriteFailed(() => setHistoryError(true)), []);
+  const updateCheck = useUpdateCheck();
+  const [mdbNotice, setMdbNotice] = useState('');
+  useEffect(() => {
+    if (!window.api?.getMdbSyncStatus) return;
+    let revision = 0;
+    const refresh = async () => {
+      const request = ++revision;
+      try {
+        // 신규 파일의 전체 조회가 실패해도 기존 명단으로 계속 발송할 수 있는 경우가 있다.
+        const status = await window.api.getMdbSyncStatus();
+        if (revision !== request) return;
+        setMdbNotice(status.canSend !== false ? '' : status.state === 'error'
+          ? 'MDB 연동을 확인할 수 없어 문자 발송을 보류합니다. MDB 설정에서 연결 상태와 오류를 확인해 주세요.'
+          : 'MDB 변경 사항을 확인하는 동안 문자 발송을 보류합니다.');
+      } catch {
+        if (revision === request) setMdbNotice('MDB 연동 상태를 확인할 수 없습니다. 발송 전 연결 상태를 확인해 주세요.');
+      }
+    };
+    const unsubscribe = window.api.onMdbSyncStatus(status => {
+      if (status.state === 'syncing') {
+        ++revision;
+        setMdbNotice('MDB 변경 사항을 확인하는 동안 문자 발송을 보류합니다.');
+      } else void refresh();
+    });
+    void refresh();
+    return () => { ++revision; unsubscribe(); };
+  }, []);
   const [smsTargets, setSmsTargets] = useState<Member[]>([]);
   const [isCardsExpanded, setIsCardsExpanded] = useState(false);
   const cardsGridRef = useRef<HTMLDivElement>(null);
@@ -209,24 +249,37 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
     setIsSendModalOpen(true);
   };
 
-  const handleExecuteSend = async (message: string, imageBase64?: string) => {
+  const handleExecuteSend = async (recipients: Member[], message: string, imageBase64?: string) => {
+    const session = window.api?.sessionId();
     const result = await sendSMS({
-      targets: smsTargets,
+      targets: recipients,
       message,
       imageBase64,
     });
     
-    if (result.success) {
+    if (session !== window.api?.sessionId()) return;
+    if (result.historyWarning) setHistoryError(true);
+    if (result.deliveryStatus === 'unknown') {
+      setIsSendModalOpen(false);
+      setModalState({
+        isOpen: true,
+        title: '접수 확인 필요',
+        message: result.error || '접수 결과가 불분명합니다. 재발송 전에 솔라피 발송 내역을 확인해 주세요.',
+        isAlert: true,
+        onConfirm: () => setModalState(null),
+      });
+      await refreshAll();
+    } else if (result.success) {
       setBalanceRefresh((value) => value + 1);
       setIsSendModalOpen(false);
       await refreshAll();
       const failedCount = result.failedCount || 0;
-      const successCount = result.successCount ?? smsTargets.length;
+      const successCount = result.successCount ?? recipients.length;
       setModalState({
         isOpen: true,
         title: result.partial ? '일부 발송 실패' : '발송 완료',
         message: result.partial
-          ? `${smsTargets.length}명 중 ${successCount}명은 접수되었고 ${failedCount}명은 실패했습니다. 발송 이력에서 실패 사유를 확인해 주세요.`
+          ? `${recipients.length}명 중 ${successCount}명은 접수되었고 ${failedCount}명은 실패했습니다. 발송 이력에서 실패 사유를 확인해 주세요.`
           : `${successCount}명에게 문자를 성공적으로 접수했습니다.`,
         isAlert: true,
         onConfirm: () => setModalState(null),
@@ -234,7 +287,7 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
     } else {
       let errorMsg = result.error || '';
       logTempleError(account?.uid, 'SMS_SEND', errorMsg || '문자 발송 실패', {
-        targetCount: smsTargets.length,
+        targetCount: recipients.length,
         hasImage: Boolean(imageBase64),
       });
       if (errorMsg.includes('존재하지 않습니다') || errorMsg.includes('유효한 수신자')) {
@@ -316,12 +369,48 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
 
   const visibleLocations = locations.filter(l => l !== '전체');
 
+  const handleRestored = async () => {
+    setSmsTargets([]);
+    setIsSendModalOpen(false);
+    setModalState(null);
+    setSearchQuery('');
+    setActiveFilter('전체');
+    setActiveLocation('전체');
+    setPage(1);
+    locationInitialized.current = false;
+    await refreshAll({ restored: true });
+  };
+
   return (
     <div className="min-h-screen bg-slate-50/50 w-full overflow-x-hidden">
-      <div className="flex flex-col h-screen w-full min-w-0">
+      <div className="flex h-screen w-full min-w-0 flex-col overflow-y-auto">
         {/* 상단 헤더 영역 */}
-        <div className="px-10 pt-8 pb-4">
+        <div className="shrink-0 px-4 pt-4 pb-2 lg:px-10 lg:pt-8 lg:pb-4">
+          <UpdateCheckNotice check={updateCheck} />
+          {mdbNotice && !updateCheck.pending && (
+            <div role="status" className="mb-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+              {mdbNotice}
+            </div>
+          )}
+          {historyError && (
+            <div role="alert" className="mb-3 flex items-center justify-between rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">
+              <span>문자 이력을 저장하지 못했습니다. 재발송 전에 솔라피 접수 내역과 디스크 여유 공간을 확인해 주세요.</span>
+              <button onClick={() => setHistoryError(false)}>닫기</button>
+            </div>
+          )}
+          {labels.failure && (
+            <div role="alert" className="mb-2 flex items-center gap-4 rounded-lg bg-amber-50 px-4 py-2 text-sm text-amber-900">
+              {labels.failure === 'lookup' ? <>
+                명패 연결을 불러오지 못했습니다.
+                <button className="font-semibold underline" onClick={labels.refresh}>명패 다시 조회</button>
+              </> : <>
+                명단과 명패 정보가 일치하지 않습니다. 명단을 새로고침하면 회원 선택이 해제됩니다.
+                <button className="shrink-0 font-semibold underline" onClick={() => void refreshAll()}>명단 새로고침</button>
+              </>}
+            </div>
+          )}
           <Header
+            onOpenLabels={() => setLabelView('list')}
             settings={settings}
             onUpdateSettings={handleSaveAndSyncSettings}
             hasMembers={visibleLocations.length > 0 || members.length > 0}
@@ -329,6 +418,8 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
             onOpenSmsHistory={() => setIsHistoryModalOpen(true)}
             solapiBalance={solapiBalance}
             onMdbSynced={refreshAll}
+            updateCheck={updateCheck}
+            onRestored={handleRestored}
             onUploadExcel={handleUpload}
             onExportExcel={handleExportExcel}
             locations={locations}
@@ -340,13 +431,13 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
         {/* 종합 관제탑 Grid UI (컴팩트 버전) */}
         {visibleLocations.length > 0 && (
           <>
-            <div className="menu-font-scope px-10 flex justify-end mb-1" style={menuFontStyle}>
+            <div className="menu-font-scope flex shrink-0 justify-end px-4 mb-1 lg:px-10" style={menuFontStyle}>
               <Button variant="ghost" size="sm" className="h-6 text-xs text-slate-500 hover:text-slate-800" onClick={() => setIsCardsExpanded(!isCardsExpanded)}>
                 {isCardsExpanded ? '카드 접기' : '카드 펼치기'}
               </Button>
             </div>
             <div
-              className={`menu-font-scope px-10 mb-4 pb-2 custom-scrollbar transition-all duration-300 ${isCardsExpanded ? 'overflow-y-auto' : 'overflow-hidden'}`}
+              className={`menu-font-scope shrink-0 px-4 lg:px-10 mb-4 pb-2 custom-scrollbar transition-all duration-300 ${isCardsExpanded ? 'overflow-y-auto' : 'overflow-hidden'}`}
               style={{
                 ...menuFontStyle,
                 maxHeight: isCardsExpanded ? `${cardRowHeights.expanded}px` : `${cardRowHeights.collapsed}px`,
@@ -422,9 +513,11 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
         )}
 
         {/* 메인 테이블 영역 */}
-        <div className="flex-1 px-10 pb-10 overflow-hidden w-full min-w-0">
+        <div className="min-h-[340px] w-full min-w-0 flex-1 overflow-hidden px-4 pb-4 lg:px-10 lg:pb-10">
           <div className="h-full bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden flex flex-col w-full min-w-0">
             <MemberTable
+              labelItems={labels.items}
+              onOpenLabel={setLabelView}
               members={members}
               totalCount={totalCount}
               totalPages={totalPages}
@@ -433,7 +526,7 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
               isLoading={isLoading}
               sortConfig={{ key: sortKey, direction: sortDir }}
               searchQuery={searchQuery}
-              filterResetKey={`${activeLocation}|${activeFilter}|${searchQuery}`}
+              filterResetKey={`${activeLocation}|${activeFilter}|${searchQuery}|${memberRevision}`}
               onPageChange={(p) => { setPage(p); }}
               onItemsPerPageChange={(l) => { setLimit(l); setPage(1); }}
               onSortChange={(k, d) => {
@@ -484,6 +577,18 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
         />
       </div>
 
+      {labelView === 'list' ? (
+        <LabelList
+          templeName={account?.templeName} revision={memberRevision}
+          onChanged={labels.refresh} onClose={() => setLabelView(null)}
+        />
+      ) : labelView && (
+        <LabelEditor
+          initial={labelView} templeName={account?.templeName}
+          onChanged={labels.refresh} onClose={() => setLabelView(null)}
+        />
+      )}
+
       <SmsSendModal 
         isOpen={isSendModalOpen}
         onClose={() => setIsSendModalOpen(false)}
@@ -502,10 +607,10 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
       />
 
       <div className="menu-font-scope" style={menuFontStyle}>
-        <SmsHistoryModal
-          isOpen={isHistoryModalOpen}
-          onClose={() => setIsHistoryModalOpen(false)}
-        />
+        {isHistoryModalOpen && <SmsHistoryModal
+          isOpen
+          onClose={() => { setIsHistoryModalOpen(false); void refreshAll(); }}
+        />}
       </div>
     </div>
   );

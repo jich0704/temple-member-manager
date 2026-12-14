@@ -2,13 +2,13 @@ import { useState, useEffect } from 'react';
 import { Button } from './button';
 import { RefreshCcw, FileText, ChevronLeft, ChevronRight, ArrowRight, X, ChevronDown, ChevronUp } from 'lucide-react';
 
-interface SyncLog {
+export interface SyncLog {
   id: number;
   timestamp: string;
   type: 'new' | 'update' | 'delete';
   source_key: string;
   name: string;
-  details: any;
+  details: Record<string, unknown> | null;
 }
 
 type TabType = 'all' | 'new' | 'update' | 'delete';
@@ -27,7 +27,7 @@ const formatTime = (raw: string) => {
 };
 
 // 값 포맷 (mdbUpdatedAt 같은 긴 날짜 문자열 정리)
-const formatValue = (v: any): string => {
+const formatValue = (v: unknown): string => {
   if (v === null || v === undefined) return '-';
   const s = String(v);
   // ISO 날짜 형식이면 포맷
@@ -82,6 +82,7 @@ const LogRow = ({ log }: { log: SyncLog }) => {
   const detailEntries = log.type === 'new'
     ? allDetailEntries.filter(([k]) => NEW_VISIBLE_KEYS.includes(k))
     : allDetailEntries;
+  const changes = detailEntries as [string, { old?: unknown; new?: unknown }][];
   const displayKey = formatSourceKey(log.source_key);
 
   return (
@@ -123,7 +124,7 @@ const LogRow = ({ log }: { log: SyncLog }) => {
           )}
           {log.type === 'update' && (
             <div className="space-y-1.5">
-              {detailEntries.map(([k, changes]: [string, any]) => (
+              {changes.map(([k, changes]) => (
                 <div key={k} className="flex items-center gap-2 text-xs min-w-0">
                   <span className="font-semibold text-slate-500 w-28 shrink-0 truncate text-right" title={k}>{k}:</span>
                   <span className="text-red-400 line-through truncate max-w-[160px]" title={formatValue(changes?.old)}>
@@ -158,46 +159,57 @@ export const MdbSyncLogsModal = ({ isOpen, onClose }: { isOpen: boolean; onClose
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [totalCount, setTotalCount] = useState(0);
-  const [loading, setLoading] = useState(false);
   const [activeTab, setActiveTab] = useState<TabType>('all');
 
-  const fetchLogs = async (pageNum: number, tab: TabType = activeTab) => {
-    if (!window.api?.getMdbSyncLogs) return;
-    setLoading(true);
-    try {
-      const res = await window.api.getMdbSyncLogs({
-        page: pageNum,
-        limit: 20,
-        type: tab === 'all' ? undefined : tab,
-      });
-      setLogs(res.logs);
-      setTotalPages(res.totalPages);
-      setTotalCount(res.totalCount);
-      setPage(res.currentPage);
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setLoading(false);
-    }
+  const [requestId, setRequestId] = useState(0);
+  const [loadedId, setLoadedId] = useState(-1);
+  const [error, setError] = useState('');
+  const [clearing, setClearing] = useState(false);
+  const loading = clearing || loadedId !== requestId;
+
+  const fetchLogs = (pageNum: number, tab: TabType = activeTab) => {
+    setPage(pageNum);
+    setActiveTab(tab);
+    setRequestId(id => id + 1);
   };
 
   useEffect(() => {
-    if (isOpen) {
-      setActiveTab('all');   // 열릴 때 항상 전체 탭으로 초기화
-      fetchLogs(1, 'all');
-    }
-  }, [isOpen]);
-
-  const handleTabChange = (tab: TabType) => {
-    setActiveTab(tab);
-    fetchLogs(1, tab);
-  };
+    if (!isOpen) return;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const result = await window.api.getMdbSyncLogs({
+          page, limit: 20, type: activeTab === 'all' ? undefined : activeTab,
+        });
+        if (cancelled) return;
+        setLogs(result.logs);
+        setTotalPages(result.totalPages);
+        setTotalCount(result.totalCount);
+        setError('');
+      } catch {
+        if (cancelled) return;
+        setError('동기화 이력을 읽지 못했습니다. 새로고침해 주세요.');
+        setLogs([]);
+        setTotalCount(0);
+        setTotalPages(1);
+      } finally {
+        if (!cancelled) setLoadedId(requestId);
+      }
+    };
+    void load();
+    return () => { cancelled = true; };
+  }, [isOpen, activeTab, page, requestId]);
 
   const clearLogs = async () => {
-    if (!window.confirm('모든 동기화 이력을 삭제하시겠습니까?')) return;
-    if (window.api?.clearMdbSyncLogs) {
+    if (!window.confirm('모든 탭의 동기화 이력을 삭제하시겠습니까? 회원 명단은 그대로 유지됩니다.')) return;
+    setClearing(true);
+    try {
       await window.api.clearMdbSyncLogs();
       fetchLogs(1, activeTab);
+    } catch {
+      setError('동기화 이력을 삭제하지 못했습니다.');
+    } finally {
+      setClearing(false);
     }
   };
 
@@ -232,7 +244,8 @@ export const MdbSyncLogsModal = ({ isOpen, onClose }: { isOpen: boolean; onClose
           {TABS.map(tab => (
             <button
               key={tab.key}
-              onClick={() => handleTabChange(tab.key)}
+              onClick={() => fetchLogs(1, tab.key)}
+              disabled={clearing}
               className={`px-4 py-2.5 text-sm font-medium border-b-2 transition-colors ${
                 activeTab === tab.key
                   ? 'border-blue-500 text-blue-600'
@@ -253,6 +266,8 @@ export const MdbSyncLogsModal = ({ isOpen, onClose }: { isOpen: boolean; onClose
                 <div className="absolute inset-0 rounded-full border-4 border-blue-500 border-t-transparent animate-spin" />
               </div>
             </div>
+          ) : error ? (
+            <p role="alert" className="p-4 text-center text-red-700">{error}</p>
           ) : logs.length === 0 ? (
             <div className="flex flex-col justify-center items-center h-48 text-slate-400">
               <FileText className="w-12 h-12 mb-2 opacity-20" />

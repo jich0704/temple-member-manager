@@ -1,287 +1,244 @@
 const fs = require('fs');
 const path = require('path');
-const { SolapiMessageService } = require('solapi');
+const { randomUUID } = require('node:crypto');
+const { BATCH_LIMIT, senderDigits, sendOnce } = require('./smsTransport.cjs');
+const { getConfig, isOptedOut, mergeOutcome, historyTarget, messageError, writeJson } = require('./smsPolicy.cjs');
 
-const MAX_MESSAGE_BYTES = 2000;
+const RETRY_DELAY = 15 * 60 * 1000;
 
-function getMessageByteLength(text) {
-  let byteLength = 0;
-  for (const char of String(text || '')) {
-    byteLength += char.codePointAt(0) <= 0x7f ? 1 : 2;
+function localDay(date) {
+  return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
+}
+
+function readLog(logPath) {
+  if (!fs.existsSync(logPath)) return {};
+  const log = JSON.parse(fs.readFileSync(logPath, 'utf8'));
+  if (!log || typeof log !== 'object' || Array.isArray(log)) {
+    throw new Error('기존 발송 기록을 읽지 못해 자동 발송을 중지했습니다.');
   }
-  return byteLength;
+  return log;
 }
 
-function applyMacros(template, member) {
-  let finalMessage = String(template || '');
-  Object.keys(member || {}).forEach((key) => {
-    finalMessage = finalMessage.split(`{${key}}`).join(String(member[key] ?? ''));
-  });
-  return finalMessage;
+// 실패가 확인된 수신자만 재시도한다. 동일 번호에 여러 명패가 있는 등 대상을 특정할 수 없으면 보류한다.
+function confirmedFailures(outcome, batch) {
+  if (outcome.deliveryStatus === 'failed') return new Set(batch.map(t => t.key));
+  if (outcome.deliveryStatus !== 'partial' || outcome.failedCount !== outcome.failedTargets.length) return new Set();
+  const byPhone = new Map();
+  for (const target of batch) byPhone.set(target.phone, byPhone.has(target.phone) ? null : target.key);
+  const keys = outcome.failedTargets.map(t => byPhone.get(t.phone.replace(/\D/g, '')));
+  return keys.every(Boolean) && new Set(keys).size === keys.length ? new Set(keys) : new Set();
 }
 
-module.exports = function setupAutoSmsService(ipcMain, store, getSolapiSession, app, saveSmsHistory, memberRepository, getSendOutcome, getFailedTargetsFromError) {
+module.exports = function setupAutoSmsService(ipcMain, store, getSolapiSession, app, saveSmsHistory, memberRepository, getSendOutcome, getFailedTargetsFromError, canSend = () => true, restorePending = () => false, updatePending = () => false) {
+  const logPath = path.join(app.getPath('userData'), 'auto-sms-log.json');
+  let disposed = false;
+  let running = false;
+  let configVersion = 0;
+
   ipcMain.handle('get-auto-sms-config', () => {
-    return store.get('autoSmsConfig') || null;
+    const config = getConfig(store);
+    return config && restorePending() ? { ...config, enabled: false } : config;
   });
-
-  ipcMain.handle('save-auto-sms-config', (event, config) => {
+  ipcMain.handle('save-auto-sms-config', (_, config) => {
+    if (config?.enabled && updatePending()) throw new Error('업데이트 검사가 끝난 뒤 자동 문자를 켜 주세요.');
+    if (restorePending()) throw new Error('명단 복원 후 설정 정리가 끝나지 않았습니다. 앱을 다시 열어 주세요.');
     store.set('autoSmsConfig', config);
+    configVersion++;
     return true;
   });
 
-  let autoSmsTimer = null;
-  let isAutoSmsRunning = false;
-
-  function startAutoSmsScheduler() {
-    if (autoSmsTimer) clearInterval(autoSmsTimer);
-    checkAndRunAutoSms();
-    
-    // 1분마다 체크
-    autoSmsTimer = setInterval(() => {
-      checkAndRunAutoSms();
-    }, 60 * 1000);
-  }
-
-  async function checkAndRunAutoSms() {
-    if (isAutoSmsRunning || !getSolapiSession()?.solapiApiKey) return;
-    const config = store.get('autoSmsConfig');
-    if (!config || !config.enabled || !config.time) return;
-
-    const now = new Date();
-    const todayStr = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
-    const lastRunDate = store.get('lastAutoSmsRunDate');
-    
-    // 오늘 이미 실행했다면 패스
-    if (lastRunDate === todayStr) return;
-
-    const [targetHour, targetMin] = config.time.split(':').map(Number);
-    const currentHour = now.getHours();
-    const currentMin = now.getMinutes();
-
-    // 설정된 시간 이후인지 확인
-    if (currentHour > targetHour || (currentHour === targetHour && currentMin >= targetMin)) {
-      isAutoSmsRunning = true;
-      try {
-        console.log(`[AutoSms] 설정 시간(${config.time})이 되었으므로 문자를 발송합니다.`);
-        const result = await executeAutoSms(config);
-        // 솔라피 설정 누락 등 치명적 실행 불가 외에는 당일 실행 완료로 기록해 60초 무한 재시도를 방지한다.
-        if (result.ok || result.attempted) {
-          store.set('lastAutoSmsRunDate', todayStr);
-        }
-      } finally {
-        isAutoSmsRunning = false;
-      }
-    }
-  }
-
-  async function executeAutoSms(config) {
+  async function run() {
     const settings = getSolapiSession();
-    if (!settings?.solapiApiKey || !settings.solapiApiSecret || !settings.solapiSenderNumber) {
-      console.error('[AutoSms] 솔라피 설정이 없어 자동발송 취소');
-      return { ok: false };
-    }
-
-    const messageService = new SolapiMessageService(settings.solapiApiKey, settings.solapiApiSecret);
-    let members = [];
-    if (memberRepository && memberRepository.getAutoSmsCandidates) {
-      // 자동 발송은 정렬·OFFSET이 필요 없는 대상 전용 조회를 사용한다.
-      members = memberRepository.getAutoSmsCandidates({ warningDays: 30 }) || [];
-    } else if (memberRepository && memberRepository.getMembersPage) {
-      const pageData = memberRepository.getMembersPage({ page: 1, limit: 500000, location: '전체', statusFilter: '한달전', warningDays: 30, criticalDays: 14 });
-      members = pageData?.members || [];
-    } else if (memberRepository) {
-      members = memberRepository.loadAll();
-    } else {
-      const raw = store.get('members') || {};
-      members = Array.isArray(raw) ? raw : Object.values(raw);
-    }
-    
-    if (members.length === 0) return { ok: true };
-
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    const logPath = path.join(app.getPath('userData'), 'auto-sms-log.json');
-    let autoSmsLog = {};
-    if (fs.existsSync(logPath)) {
-      try { autoSmsLog = JSON.parse(fs.readFileSync(logPath, 'utf8')); } catch (e) {}
-    }
-
-    let allRulesSucceeded = true;
-    const rules = Array.isArray(config.rules) ? config.rules : [];
-    for (const rule of rules) {
-      if (!rule.enabled || !rule.template) continue;
-
-      let validTargets = [];
-
-      for (const member of members) {
-        // 위치별 발송 설정 확인 (true로 명시된 경우에만 발송, 기본=미발송)
-        const memberLoc = String(member['위치명'] || '').trim() || '미지정';
-        if (!config.locationEnabled || config.locationEnabled[memberLoc] !== true) continue;
-
-        const rawPhone = String(member.phone || member['휴대폰'] || member['전화번호'] || member['연락처'] || '').replace(/[^0-9]/g, '');
-        if (!rawPhone) continue;
-
-        const expireStr = String(member['최종납부월'] || member['납부만료월'] || '').trim();
-        if (!expireStr) continue;
-
-        const [yyyy, mm] = expireStr.split(/[-./]/).map(Number);
-        if (!yyyy || !mm || mm < 1 || mm > 12) continue;
-
-        const expireDate = new Date(yyyy, mm, 0, 0, 0, 0, 0);
-        const diffMs = expireDate.getTime() - today.getTime();
-        const diffDays = Math.round(diffMs / (1000 * 60 * 60 * 24));
-
-        let shouldSend = false;
-        if (rule.type === '1month' && diffDays > 14 && diffDays <= 30) shouldSend = true;
-        else if (rule.type === '2weeks' && diffDays > 7 && diffDays <= 14) shouldSend = true;
-        else if (rule.type === '1week' && diffDays >= 0 && diffDays <= 7) shouldSend = true;
-
-        if (shouldSend) {
-          const shindoNo = member['신도번호'] || '';
-          const daeju = member['대주'] || '';
-          const dongchamja = member['동참자'] || '';
-          const lampNo = member['인등번호'] || member.index || rawPhone;
-          
-          const uniqueKey = `${memberLoc}_${lampNo}_${shindoNo}_${daeju}_${dongchamja}`;
-          const duplicateKey = `${uniqueKey}_${rule.type}_${yyyy}-${String(mm).padStart(2, '0')}`;
-          
-          if (!autoSmsLog[duplicateKey]) {
-            validTargets.push({ member, duplicateKey, rawPhone });
-          }
-        }
-      }
-
-      if (validTargets.length === 0) continue;
-
-      const invalidTargets = [];
-      const messageTargets = [];
-      for (const target of validTargets) {
-        const finalMessage = applyMacros(rule.template, target.member);
-        const byteLength = getMessageByteLength(finalMessage);
-        if (!finalMessage.trim()) {
-          invalidTargets.push({
-            ...target,
-            error: '매크로 치환 후 메시지 내용이 비어 있습니다.',
-          });
-          continue;
-        }
-        if (byteLength > MAX_MESSAGE_BYTES) {
-          invalidTargets.push({
-            ...target,
-            error: `매크로 치환 후 메시지가 ${byteLength.toLocaleString()}바이트입니다. 최대 ${MAX_MESSAGE_BYTES.toLocaleString()}바이트까지 발송할 수 있습니다.`,
-          });
-          continue;
-        }
-        messageTargets.push({
-          ...target,
-          message: {
-            to: target.rawPhone,
-            from: settings.solapiSenderNumber.replace(/[^0-9]/g, ''),
-            text: finalMessage,
-          },
-        });
-      }
-
-      const typeLabel = rule.type === '1month'
-        ? '만료 한달 전'
-        : rule.type === '2weeks'
-          ? '만료 2주 전'
-          : '만료 1주 전';
-      const historyTargets = validTargets.map(t => ({
-        name: t.member.name || t.member['동참자'] || t.member['대주'] || t.member['이름'] || '이름없음',
-        phone: t.member.phone || t.member['휴대폰'] || t.member['전화번호'] || t.member['연락처'] || ''
-      }));
-
-      if (messageTargets.length === 0) {
+    if (!settings?.solapiApiKey || !settings.solapiApiSecret || !canSend()) return;
+    const config = getConfig(store);
+    if (!config?.enabled || !/^([01]\d|2[0-3]):[0-5]\d$/.test(config.time)) return;
+    const version = configVersion;
+    const now = new Date();
+    const day = localDay(now);
+    const [hour, minute] = config.time.split(':').map(Number);
+    if (now.getHours() * 60 + now.getMinutes() < hour * 60 + minute) return;
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const retry = store.get('lastAutoSmsRunDate') === day;
+    const retryAt = store.get('autoSmsRetryAt');
+    if (retry && (!retryAt || now.getTime() < retryAt)) return;
+    const stillCurrent = () => !disposed && version === configVersion && getSolapiSession() === settings
+      && localDay(new Date()) === day && canSend();
+    let from;
+    try {
+      from = senderDigits(settings.solapiSenderNumber);
+    } catch (error) {
+      if (store.get('invalidSenderDate') !== day) {
         saveSmsHistory({
-          id: Date.now().toString() + '_' + rule.type,
-          date: new Date().toISOString(),
-          template: `[자동 발송 실패]\n${rule.template}`,
-          hasImage: false,
-          targets: historyTargets,
-          success: false,
-          deliveryStatus: 'failed',
-          successCount: 0,
-          failedCount: invalidTargets.length,
-          failedTargets: invalidTargets.map(t => ({ phone: t.rawPhone, error: t.error })),
-          errorMsg: '발송 가능한 메시지가 없습니다. 매크로 치환 결과를 확인해 주세요.',
+          id: randomUUID(), date: now.toISOString(), template: '[자동 발송 보류]', hasImage: false,
+          targets: [], deliveryStatus: 'failed', success: false, successCount: 0, failedCount: 0,
+          failedTargets: [], errorMsg: error.message,
         });
-        allRulesSucceeded = false;
-        continue;
+        store.set('invalidSenderDate', day);
       }
-
-      try {
-        const result = await messageService.send(messageTargets.map(t => t.message), { showMessageList: true });
-        const outcome = typeof getSendOutcome === 'function'
-          ? getSendOutcome(result, messageTargets.length)
-          : { deliveryStatus: 'success', successCount: messageTargets.length, failedCount: 0, failedTargets: [] };
-        const failedPhones = new Set(outcome.failedTargets.map((target) => String(target.phone || '').replace(/[^0-9]/g, '')));
-
-        // 실패 목록을 받은 경우에만 성공한 대상만 완료 처리한다. 실패한 번호는 다음 실행에서 재시도한다.
-        if (outcome.failedCount === 0 || outcome.failedTargets.length > 0) {
-          for (const { duplicateKey, rawPhone } of messageTargets) {
-            if (!failedPhones.has(rawPhone)) {
-              autoSmsLog[duplicateKey] = new Date().toISOString();
+      return; // 설정을 수정하면 당일에도 정상 실행할 수 있다.
+    }
+    // 접수 직후 동기화·로그아웃으로 이후 규칙을 처리하지 못해도 예약은 이력에 남는다.
+    // 첫 실행이 중단된 경우에는 남은 규칙을 먼저 처리하고 같은 날의 예약을 복구한다.
+    let nextRetryAt = 0;
+    if (!retry) {
+      for (const entry of Object.values(readLog(logPath))) {
+        if (entry?.retryDay === day) {
+          nextRetryAt = Math.max(nextRetryAt, Number(entry.retryAt) || retryAt || Date.now() + RETRY_DELAY);
+        }
+      }
+    }
+    for (const rule of config.rules) {
+      if (!stillCurrent()) return;
+      if (!rule.enabled || !rule.template) continue;
+      const log = readLog(logPath);
+      const rows = memberRepository.getAutoSmsCandidates({ warningDays: 30 });
+      const candidates = collectTargets(rows, rule, config, today, log, day, retry);
+      for (let offset = 0; offset < candidates.length; offset += BATCH_LIMIT) {
+        if (!stillCurrent()) return;
+        const page = candidates.slice(offset, offset + BATCH_LIMIT);
+        // 앞 묶음을 처리하는 동안 바뀐 회원에게 이전 내용이 발송되지 않도록 다시 읽는다.
+        if (offset && memberRepository.getMemberById) {
+          const stale = page.some(({ member }) => {
+            const current = memberRepository.getMemberById(member.index);
+            return !current || JSON.stringify(current) !== JSON.stringify(member);
+          });
+          if (stale) return;
+        }
+        const batch = page.filter(t => !t.error);
+        const invalid = page.filter(t => t.error).map(t => ({ phone: t.phone, error: t.error }));
+        let result;
+        let outcome = { deliveryStatus: 'failed', successCount: 0, failedCount: 0, failedTargets: [] };
+        let errorMsg;
+        if (batch.length) {
+          // 요청 전에 기록한다. 응답 유실·앱 종료 시에도 같은 요청을 다시 보내지 않는다.
+          const reserving = readLog(logPath);
+          for (const { key } of batch) reserving[key] = { pending: true };
+          writeJson(logPath, reserving);
+          let rejected = false;
+          try {
+            // 중복 행과 충돌은 이미 걸렀다. 가족 번호를 공유하는 다른 인등도 각각 접수한다.
+            result = await sendOnce(settings, batch.map(t => ({ to: t.phone, from, text: t.text })), true);
+            outcome = getSendOutcome(result, batch.length);
+          } catch (error) {
+            rejected = error.rejected === true;
+            const failedTargets = getFailedTargetsFromError(error);
+            outcome = {
+              deliveryStatus: rejected || failedTargets.length === batch.length ? 'failed' : 'unknown',
+              successCount: 0, failedCount: rejected ? batch.length : failedTargets.length, failedTargets,
+            };
+            if (rejected) errorMsg = error.message;
+          }
+          const failed = confirmedFailures(outcome, batch);
+          const latestLog = readLog(logPath);
+          for (const { key, phone } of batch) {
+            if (failed.has(key)) {
+              if (retry || rejected) {
+                latestLog[key] = { exhausted: day };
+              } else {
+                const due = Date.now() + RETRY_DELAY;
+                latestLog[key] = { retryDay: day, phone, retryAt: due };
+                nextRetryAt = Math.max(nextRetryAt, due);
+              }
+            } else if (outcome.deliveryStatus === 'success' || failed.size > 0) {
+              latestLog[key] = new Date().toISOString();
             }
           }
+          writeJson(logPath, latestLog);
+          if (outcome.deliveryStatus === 'unknown' || (outcome.deliveryStatus === 'partial' && !failed.size)) {
+            errorMsg = '접수 대상이 불분명하여 자동 재시도를 보류했습니다. 솔라피에서 결과를 확인해 주세요.';
+          }
         }
-        fs.writeFileSync(logPath, JSON.stringify(autoSmsLog, null, 2), 'utf8');
-        
-        const failedTargets = [
-          ...invalidTargets.map(t => ({ phone: t.rawPhone, error: t.error })),
-          ...outcome.failedTargets,
-        ];
-        const failedCount = failedTargets.length;
-        const deliveryStatus = failedCount === 0
-          ? 'success'
-          : outcome.successCount > 0
-            ? 'partial'
-            : 'failed';
-        
+
+        const summary = mergeOutcome(outcome, invalid);
+        const success = summary.deliveryStatus === 'success';
         saveSmsHistory({
-          id: Date.now().toString() + '_' + rule.type,
-          date: new Date().toISOString(),
-          template: `[자동 발송: ${typeLabel}]\n${rule.template}`,
-          hasImage: false,
-          targets: historyTargets,
-          success: deliveryStatus === 'success',
-          deliveryStatus,
-          successCount: outcome.successCount,
-          failedCount,
-          failedTargets,
-          errorMsg: failedCount > 0 ? `${failedCount}명 발송 실패` : undefined,
-          result
+          id: randomUUID(), date: new Date().toISOString(),
+          template: '[자동 발송' + (retry ? ' 재시도' : '') + ']\n' + rule.template,
+          hasImage: false, targets: page.map(t => historyTarget(t.member)), success, ...summary, result,
+          errorMsg: success ? undefined : errorMsg || invalid[0]?.error || summary.failedCount + '명 접수 실패',
         });
-        if (deliveryStatus !== 'success') allRulesSucceeded = false;
-      } catch (e) {
-        console.error('Auto SMS Send Error:', e);
-        const failedTargets = typeof getFailedTargetsFromError === 'function'
-          ? getFailedTargetsFromError(e)
-          : [];
-        saveSmsHistory({
-          id: Date.now().toString() + '_' + rule.type,
-          date: new Date().toISOString(),
-          template: `[자동 발송 실패]\n${rule.template}`,
-          hasImage: false,
-          targets: validTargets.map(t => ({
-            name: t.member.name || t.member['동참자'] || t.member['대주'] || t.member['이름'] || '이름없음',
-            phone: t.member.phone || t.member['휴대폰'] || t.member['전화번호'] || t.member['연락처'] || ''
-          })),
-          success: false,
-          deliveryStatus: 'failed',
-          successCount: 0,
-          failedCount: failedTargets.length || validTargets.length,
-          failedTargets,
-          errorMsg: e.message,
-        });
-        allRulesSucceeded = false;
       }
     }
-    return { ok: allRulesSucceeded, attempted: true };
+    if (disposed) return;
+    store.set('autoSmsRetryAt', nextRetryAt);
+    store.set('lastAutoSmsRunDate', day);
+    if (!retry && nextRetryAt && nextRetryAt <= Date.now() && stillCurrent()) await run();
   }
 
-  // start the scheduler immediately
-  startAutoSmsScheduler();
+  async function tick() {
+    if (running || disposed) return;
+    running = true;
+    try {
+      await run();
+    } catch (error) {
+      console.error('자동 발송 중단', error);
+    } finally {
+      running = false;
+    }
+  }
+
+  void tick();
+  const timer = setInterval(tick, 60_000);
+  const dispose = () => {
+    disposed = true;
+    clearInterval(timer);
+  };
+  dispose.isRunning = () => running;
+  return dispose;
 };
+
+const clean = value => String(value ?? '').trim().normalize('NFC');
+
+function collectTargets(rows, rule, config, today, log, day, retry) {
+  const groups = new Map();
+  for (const member of rows) {
+    const oldLocation = clean(member['위치명']) || '미지정';
+    const location = clean(member['위치명']) || clean(member['인등위치']) || '미지정';
+    if (config.locationEnabled?.[location] !== true) continue;
+    const { phone, name } = historyTarget(member);
+    const month = clean(member['최종납부월'] || member['납부만료월']);
+    const [year, mm] = month.split(/[-./]/).map(Number);
+    if (!year || !mm || mm < 1 || mm > 12) continue;
+    const expiry = new Date(year, mm, 0);
+    const days = Math.round((expiry.getTime() - today.getTime()) / 86400000);
+    const type = days > 14 ? '1month' : days > 7 ? '2weeks' : '1week';
+    if (days < 0 || days > 30 || type !== rule.type) continue;
+    const paymentMonth = year + '-' + String(mm).padStart(2, '0');
+    const lamp = clean(member['인등번호']);
+    const rawSuffix = [member['신도번호'] || '', member['대주'] || '', member['동참자'] || '', type, paymentMonth];
+    const suffix = rawSuffix.map(clean);
+    const slot = lamp ? ['lamp', lamp] : member.mdbReceiveMemberId ? ['mdb', member.mdbReceiveMemberId] : ['user', phone];
+    const key = JSON.stringify([location, ...slot, clean(name), ...suffix]);
+    const groupKey = lamp || member.mdbReceiveMemberId ? JSON.stringify([location, ...slot, type, paymentMonth]) : key;
+    // 구버전은 인등위치 열을 무시하고 위치명만 사용했다. 이전 키와 정규화된 키 모두 검사한다.
+    const oldLamp = member['인등번호'] || member.index || phone;
+    const prior = log[key] || log[[oldLocation, oldLamp, ...rawSuffix].join('_')]
+      || log[[location, lamp || member.mdbReceiveMemberId || member.index || phone, ...suffix].join('_')]
+      || (!lamp && log[JSON.stringify([location, phone, name, ...rawSuffix])]);
+    const macros = { ...member, '대주': member['대주'] || name, '최종납부월': paymentMonth, '만료일': paymentMonth + '-' + expiry.getDate(), '남은일수': days };
+    const text = rule.template.replace(/\{([^{}]+)\}/g, (match, field) =>
+      Object.hasOwn(macros, field) ? String(macros[field] ?? '') : match);
+    const target = { key, member, phone, name, text, error: !phone ? '전화번호가 비어 있습니다.' : messageError(text) };
+    const identity = JSON.stringify([phone, clean(name), ...suffix, clean(text)]);
+    const group = groups.get(groupKey) || { members: new Map(), location, lamp };
+    if (isOptedOut(member)) group.optedOut = true;
+    else group.members.set(identity, target);
+    if (prior) group.prior = prior;
+    groups.set(groupKey, group);
+  }
+
+  const targets = [];
+  for (const { members, prior, optedOut, location, lamp } of groups.values()) {
+    if (!members.size) continue;
+    const conflict = members.size > 1 || optedOut;
+    if (!conflict && !retry && prior && ((!prior.retryDay && !prior.exhausted) || prior.retryDay === day || prior.exhausted === day)) continue;
+    for (const target of members.values()) {
+      if (retry && (prior?.retryDay !== day || prior.phone !== target.phone)) continue;
+      if (conflict) {
+        target.error = location + ' ' + lamp + '의 수신자 정보 또는 수신 동의가 일치하지 않아 자동 발송을 보류했습니다.';
+      }
+      targets.push(target);
+    }
+  }
+  return targets;
+}

@@ -74,8 +74,13 @@ class MdbReader
 
     static OleDbConnection OpenConnection(string path, string password)
     {
-        var connectionString = "Provider=Microsoft.Jet.OLEDB.4.0;Data Source=" + path + ";Jet OLEDB:Database Password=" + password + ";";
-        var connection = new OleDbConnection(connectionString);
+        // Jet의 기본 연결은 조회만 해도 MDB를 갱신할 수 있다.
+        var options = new OleDbConnectionStringBuilder();
+        options.Provider = "Microsoft.Jet.OLEDB.4.0";
+        options.DataSource = path;
+        options["Jet OLEDB:Database Password"] = password;
+        options["Mode"] = "Read";
+        var connection = new OleDbConnection(options.ConnectionString);
         connection.Open();
         return connection;
     }
@@ -125,7 +130,7 @@ class MdbReader
             return;
         }
 
-        var rows = ReadRows(connection, where);
+        var rows = ReadRows(connection, where, HasParticipantDeleted(connection));
         AttachPaymentMonths(connection, rows);
 
         WriteJson(new Dictionary<string, object> {
@@ -152,7 +157,9 @@ class MdbReader
 
         // 전체 건수는 한 번만 구한다. 이후 페이지에서는 ReceiveMemberID 오름차순
         // 키셋 커서를 사용하므로 OFFSET 성능 저하와 중복/누락을 피한다.
-        var baseWhere = BuildWhereClause(keyword, since, 0);
+        var hasParticipantDeleted = HasParticipantDeleted(connection);
+        var checkParticipants = GetOption(options, "checkParticipants") == "1";
+        var baseWhere = BuildWhereClause(keyword, since, Math.Max(0, afterReceiveMemberId));
         var countSql = "SELECT COUNT(*) FROM ((([ReceiveMember] rm LEFT JOIN [Receive] r ON rm.ReceiveID = r.ReceiveID) LEFT JOIN [Member] m ON rm.MemberID = m.MemberID) LEFT JOIN [FamilyInfo] fi ON r.FamilyInfoID = fi.FamilyInfoID) WHERE " + baseWhere;
         var total = ExecuteScalarInt(connection, countSql);
         var cursor = Math.Max(0, afterReceiveMemberId);
@@ -161,8 +168,8 @@ class MdbReader
         while (true)
         {
             var where = BuildWhereClause(keyword, since, cursor);
-            var rows = ReadRows(connection, where, pageSize, true);
-            AttachPaymentMonths(connection, rows);
+            var rows = ReadRows(connection, where, hasParticipantDeleted, pageSize, true, checkParticipants);
+            if (!checkParticipants) AttachPaymentMonths(connection, rows);
             processed += rows.Count;
             if (rows.Count > 0) cursor = rows.Max(row => Convert.ToInt32(row["mdbReceiveMemberId"]));
             var hasMore = rows.Count == pageSize;
@@ -181,14 +188,44 @@ class MdbReader
             if (!hasMore) break;
         }
 
+        var paymentCount = 0;
+        if (GetOption(options, "includePayments") == "1")
+            paymentCount = StreamPayments(connection, pageSize);
+
         WriteJsonLine(new Dictionary<string, object> {
             { "type", "complete" },
             { "ok", true },
             { "total", total },
             { "processed", processed },
+            { "paymentCount", paymentCount },
             { "nextCursor", cursor },
             { "syncedAt", DateTime.Now.ToString("o") }
         });
+    }
+
+    // 월별 납부 내역만 바뀐 경우 ReceiveMember의 수정 시각은 그대로일 수 있다.
+    // 보정 시 한 번만 집계하고 이름·연락처 없이 접수 ID와 최종월만 전송한다.
+    static int StreamPayments(OleDbConnection connection, int pageSize)
+    {
+        var count = 0;
+        var batch = new List<int[]>(pageSize);
+        const string sql = "SELECT ReceiveID, MAX(ReceiveYr * 100 + ReceiveMon) AS LastYm FROM [ReceiveCollectMonth] WHERE ReceiveID > 0 GROUP BY ReceiveID";
+        using (var command = new OleDbCommand(sql, connection))
+        using (var reader = command.ExecuteReader())
+        {
+            while (reader.Read())
+            {
+                batch.Add(new[] { IntValue(reader, "ReceiveID"), IntValue(reader, "LastYm") });
+                count++;
+                if (batch.Count == pageSize)
+                {
+                    WriteJsonLine(new { type = "payments", rows = batch });
+                    batch.Clear();
+                }
+            }
+        }
+        if (batch.Count > 0) WriteJsonLine(new { type = "payments", rows = batch });
+        return count;
     }
 
     static string BuildWhereClause(string keyword, string since, int afterReceiveMemberId)
@@ -211,13 +248,28 @@ class MdbReader
         return where;
     }
 
-    static List<Dictionary<string, object>> ReadRows(OleDbConnection connection, string where, int pageSize = 0, bool ascending = false)
+    // 일부 MDB에는 동참자 단위 삭제 열이 없다. 스키마 조회 오류는 동기화를 중단시킨다.
+    static bool HasParticipantDeleted(OleDbConnection connection)
+    {
+        using (var command = new OleDbCommand("SELECT * FROM [ReceiveMember] WHERE 1=0", connection))
+        using (var reader = command.ExecuteReader())
+        {
+            for (var i = 0; i < reader.FieldCount; i++)
+                if (String.Equals(reader.GetName(i), "Deleted", StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+    }
+
+    static List<Dictionary<string, object>> ReadRows(OleDbConnection connection, string where, bool hasParticipantDeleted, int pageSize = 0, bool ascending = false, bool checkParticipants = false)
     {
         var topClause = pageSize > 0 ? "TOP " + pageSize.ToString(CultureInfo.InvariantCulture) + " " : "";
         var direction = ascending ? "ASC" : "DESC";
+        // 증분 동기화에도 삭제된 신청의 ID를 전달해야 하므로 WHERE로 제외하지 않는다.
+        var participantDeleted = hasParticipantDeleted ? "rm.[Deleted]" : "0";
         var sql = @"
 SELECT " + topClause + @"
   rm.ReceiveMemberID,
+  " + participantDeleted + @" AS RmDeleted,
   rm.ReceiveID,
   rm.MemberID,
   rm.LocID,
@@ -284,7 +336,7 @@ ORDER BY rm.ReceiveMemberID " + direction;
                 var memberName = FirstNonEmpty(StringValue(reader, "MemberName"), StringValue(reader, "RmMemberName"));
                 var familyHolder = FirstNonEmpty(StringValue(reader, "FamilyHolderName"), memberName);
                 var phone = FirstNonEmpty(StringValue(reader, "MobilePhone"), StringValue(reader, "FamilyPhone"));
-                var deleted = BoolValue(reader, "ReceiveDeleted") || BoolValue(reader, "MemberDeleted");
+                var deleted = BoolValue(reader, "RmDeleted") || BoolValue(reader, "ReceiveDeleted") || BoolValue(reader, "MemberDeleted");
                 var updatedAt = LatestDateIso(DateValue(reader, "RmUpdatedt"), DateValue(reader, "ReceiveUpdatedt"), DateValue(reader, "MemberUpdatedt"));
 
                 var row = new Dictionary<string, object>();
@@ -295,10 +347,15 @@ ORDER BY rm.ReceiveMemberID " + direction;
                 row["mdbLocId"] = IntValue(reader, "LocID");
                 row["mdbUpdatedAt"] = updatedAt;
                 row["mdbDeleted"] = deleted;
+                // 기존 명단 정정 시에만 개별 삭제와 접수/회원 삭제를 구분한다.
+                if (checkParticipants)
+                    row["mdbParticipantDeleted"] = hasParticipantDeleted ? (object)BoolValue(reader, "RmDeleted") : null;
                 row["name"] = memberName;
                 row["phone"] = phone;
                 row["status"] = "활동";
-                row["인등번호"] = StringValue(reader, "LocNum") != "" && StringValue(reader, "LocNum") != "0" ? StringValue(reader, "LocNum") : StringValue(reader, "ReceiveMemberID");
+                var lampNumber = NonZero(StringValue(reader, "LocNum").Trim());
+                row["인등번호"] = lampNumber;
+                row["mdbHasLampNumber"] = lampNumber.Length > 0;
                 row["위치명"] = locationName;
                 row["등록일"] = FirstNonEmpty(StringValue(reader, "Startdt"), DateLabel(DateValue(reader, "ReceiveCreatedt")));
                 row["신도번호"] = FirstNonEmpty(StringValue(reader, "MemberNumber"), NonZero(StringValue(reader, "MemberNo")), StringValue(reader, "MemberID"));

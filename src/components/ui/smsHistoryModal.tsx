@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect } from 'react';
 import { X, Clock, CheckCircle2, XCircle, Trash2, Users, Image as ImageIcon, ChevronLeft, ChevronRight, ChevronDown, ChevronUp } from 'lucide-react';
 import { Button } from './button';
 import { Badge } from './badge';
@@ -15,37 +15,52 @@ const ITEMS_PER_PAGE = 10;
 
 export const SmsHistoryModal = ({ isOpen, onClose }: SmsHistoryModalProps) => {
   const [history, setHistory] = useState<SmsHistoryItem[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
+  const [loadedKey, setLoadedKey] = useState('');
+  const [error, setError] = useState('');
   const [activeTab, setActiveTab] = useState<FilterTab>('all');
   const [page, setPage] = useState(1);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
 
-  useEffect(() => {
-    if (isOpen) {
-      setActiveTab('all');
-      setPage(1);
-      setExpandedIds(new Set());
-      loadHistory();
-    }
-  }, [isOpen]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [revision, setRevision] = useState(0);
 
-  const loadHistory = async () => {
-    setIsLoading(true);
-    try {
-      const data = await window.api.getSmsHistory();
-      setHistory(data || []);
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setIsLoading(false);
-    }
-  };
+  const queryKey = [activeTab, page, revision].join('-');
+  const isLoading = loadedKey !== queryKey;
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    window.api.getSmsHistory({ page, limit: ITEMS_PER_PAGE, filter: activeTab })
+      .then(data => {
+        if (cancelled) return;
+        setError('');
+        setExpandedIds(new Set());
+        setHistory(data.items);
+        setTotalCount(data.totalCount);
+        setPage(data.page);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setError('발송 이력을 읽지 못했습니다. 기존 파일을 확인해 주세요.');
+        setHistory([]);
+        setTotalCount(0);
+      })
+      .finally(() => { if (!cancelled) setLoadedKey(queryKey); });
+    return () => { cancelled = true; };
+  }, [isOpen, activeTab, page, queryKey]);
 
   const handleClear = async () => {
-    if (confirm('발송 이력을 모두 삭제하시겠습니까? (이 작업은 되돌릴 수 없습니다)')) {
-      await window.api.clearSmsHistory();
-      setHistory([]);
-      setPage(1);
+    if (confirm('이 사찰의 모든 탭에 있는 발송 이력을 삭제할까요? 이전 버전에서 가져온 원본 파일과 자동 발송 중복 방지 기록은 그대로 남습니다.')) {
+      try {
+        await window.api.clearSmsHistory();
+        setHistory([]);
+        setTotalCount(0);
+        setError('');
+        setPage(1);
+        setRevision(value => value + 1);
+      } catch {
+        setError('발송 이력을 삭제하지 못했습니다.');
+      }
     }
   };
 
@@ -58,7 +73,7 @@ export const SmsHistoryModal = ({ isOpen, onClose }: SmsHistoryModalProps) => {
     });
   };
 
-  const getCostString = (result?: any) => {
+  const getCostString = (result?: SmsHistoryItem['result']) => {
     if (!result) return null;
     let cost = 0;
     if (result.groupInfo?.cost) {
@@ -72,18 +87,7 @@ export const SmsHistoryModal = ({ isOpen, onClose }: SmsHistoryModalProps) => {
   const getDeliveryStatus = (item: SmsHistoryItem) =>
     item.deliveryStatus || (item.success ? 'success' : 'failed');
 
-  const filteredHistory = useMemo(() => {
-    if (activeTab === 'success') return history.filter((item) => getDeliveryStatus(item) === 'success');
-    if (activeTab === 'fail') return history.filter((item) => getDeliveryStatus(item) !== 'success');
-    return history;
-  }, [history, activeTab]);
-
-  const totalCount = filteredHistory.length;
   const totalPages = Math.max(1, Math.ceil(totalCount / ITEMS_PER_PAGE));
-  const paginatedHistory = useMemo(() => {
-    const start = (page - 1) * ITEMS_PER_PAGE;
-    return filteredHistory.slice(start, start + ITEMS_PER_PAGE);
-  }, [filteredHistory, page]);
 
   if (!isOpen) return null;
 
@@ -97,12 +101,12 @@ export const SmsHistoryModal = ({ isOpen, onClose }: SmsHistoryModalProps) => {
             </div>
             <div>
               <h2 className="text-lg font-bold text-gray-800">문자 발송 이력</h2>
-              <p className="text-xs text-gray-500">최근 발송한 내역을 확인합니다. (최대 100건 보관)</p>
+              <p className="text-xs text-gray-500">이 PC에 저장된 발송 내역과 접수 결과를 확인합니다.</p>
             </div>
           </div>
           <div className="flex items-center gap-2">
             <span className="text-sm text-slate-500 mr-1">총 {totalCount}건</span>
-            <Button variant="outline" size="sm" onClick={loadHistory} disabled={isLoading}>
+            <Button variant="outline" size="sm" onClick={() => setRevision(value => value + 1)} disabled={isLoading}>
               새로고침
             </Button>
             <Button
@@ -125,7 +129,7 @@ export const SmsHistoryModal = ({ isOpen, onClose }: SmsHistoryModalProps) => {
           {[
             { key: 'all' as FilterTab, label: '전체' },
             { key: 'success' as FilterTab, label: '성공' },
-            { key: 'fail' as FilterTab, label: '실패' },
+            { key: 'fail' as FilterTab, label: '실패 및 확인 필요' },
           ].map((tab) => (
             <button
               key={tab.key}
@@ -150,13 +154,15 @@ export const SmsHistoryModal = ({ isOpen, onClose }: SmsHistoryModalProps) => {
             <div className="flex justify-center py-10 text-slate-400">
               <span className="animate-pulse flex items-center gap-2"><Clock className="w-5 h-5 animate-spin" /> 불러오는 중...</span>
             </div>
-          ) : paginatedHistory.length === 0 ? (
+          ) : error ? (
+            <p role="alert" className="p-4 text-center text-red-700">{error}</p>
+          ) : history.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-16 text-slate-400">
               <Clock className="w-12 h-12 mb-3 text-slate-200" />
               <p>기록된 문자 발송 이력이 없습니다.</p>
             </div>
           ) : (
-            paginatedHistory.map((item) => {
+            history.map((item) => {
               const isExpanded = expandedIds.has(item.id);
               const deliveryStatus = getDeliveryStatus(item);
               const singleLinePreview = (item.template || '').replace(/\s+/g, ' ').trim();
@@ -171,6 +177,10 @@ export const SmsHistoryModal = ({ isOpen, onClose }: SmsHistoryModalProps) => {
                       {deliveryStatus === 'success' ? (
                         <Badge className="bg-green-100 text-green-700 hover:bg-green-100 border-green-200">
                           <CheckCircle2 className="w-3 h-3 mr-1" />성공
+                        </Badge>
+                      ) : deliveryStatus === 'unknown' ? (
+                        <Badge className="bg-amber-100 text-amber-700 hover:bg-amber-100 border-amber-200">
+                          <Clock className="w-3 h-3 mr-1" />확인 필요
                         </Badge>
                       ) : deliveryStatus === 'partial' ? (
                         <Badge className="bg-amber-100 text-amber-700 hover:bg-amber-100 border-amber-200">

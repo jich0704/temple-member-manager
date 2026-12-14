@@ -56,4 +56,4 @@ const Button = React.forwardRef<HTMLButtonElement, React.ComponentProps<"button"
 )
 Button.displayName = "Button"
 
-export { Button, buttonVariants }
+export { Button }

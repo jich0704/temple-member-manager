@@ -1,4 +1,4 @@
-import { AlertCircle, Check, X } from 'lucide-react';
+import { AlertCircle, Check } from 'lucide-react';
 import { Button } from './button';
 
 interface ConfirmModalProps {

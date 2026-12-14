@@ -5,14 +5,13 @@ import { stdin as input, stdout as output } from 'node:process';
 import {
   DROPBOX_ENV_FILE,
   ensureFolderExists,
+  ensureUpdateManifest,
   getCurrentAccount,
   getOrCreatePublicViewLink,
   joinDropboxPath,
   loadDropboxConfig,
   normalizeDropboxFolder,
-  pathExists,
   saveDropboxConfig,
-  uploadSmallFile,
 } from './dropbox-api.mjs';
 
 function base64Url(buf) {
@@ -130,9 +129,8 @@ async function main() {
     await ensureFolderExists(accessToken, folder);
 
     const manifestDropboxPath = joinDropboxPath(folder, 'dropbox-latest.json');
-    const exists = await pathExists(accessToken, manifestDropboxPath);
-    if (!exists) {
-      await uploadSmallFile(accessToken, manifestDropboxPath, '{}\n');
+    const created = await ensureUpdateManifest(accessToken, manifestDropboxPath);
+    if (created) {
       console.log(`[OK] 초기 ${manifestDropboxPath} 생성 완료`);
     } else {
       console.log(`[OK] 기존 ${manifestDropboxPath} 발견 (기존 고정 링크 그대로 유지!)`);

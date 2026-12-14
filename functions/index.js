@@ -1,3 +1,4 @@
+const { createHash, randomUUID } = require('node:crypto');
 const { initializeApp } = require('firebase-admin/app');
 const { getAuth } = require('firebase-admin/auth');
 const { FieldValue, getFirestore } = require('firebase-admin/firestore');
@@ -31,7 +32,7 @@ function adminCall(handler) {
     if (request.auth?.token?.masterAdmin !== true) {
       throw new HttpsError('permission-denied', '마스터 관리자 권한이 필요합니다.');
     }
-    return handler(request.data, getFirestore().collection('temples'));
+    return handler(request.data, getFirestore().collection('temples'), request.auth.uid);
   });
 }
 
@@ -40,12 +41,116 @@ function isTemple(data) {
   return !!data && !data.templeId && !data.templeDeletedAt;
 }
 
-exports.createTemple = adminCall(async (data, temples) => {
+// 구형 문서는 수정하지 않고 표시할 때만 값을 보완한다.
+function label(value) {
+  if (typeof value === 'string') return value.trim();
+  return Number.isFinite(value) ? String(value) : '';
+}
+
+function templeLabel(data, id) {
+  return label(data.templeName) || label(data.loginId) || id;
+}
+
+// 같은 관리자가 재전송한 한 작업만 재사용한다. 사찰명은 고유 키가 아니다.
+function operationId(kind, actor, requestId = randomUUID()) {
+  if (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)) {
+    throw new HttpsError('invalid-argument', '등록 요청 번호가 올바르지 않습니다.');
+  }
+  const key = JSON.stringify([kind, actor, requestId.toLowerCase()]);
+  return kind + '-' + createHash('sha256').update(key).digest('hex').slice(0, 32);
+}
+
+exports.createTemple = adminCall(async (data, temples, actor) => {
   const templeName = requireText(data?.templeName, '사찰명');
-  await temples.add({ templeName, kind: 'temple', createdAt: FieldValue.serverTimestamp() });
+  const ref = temples.doc(operationId('temple', actor, data.requestId));
+  await temples.firestore.runTransaction(async (tx) => {
+    const current = (await tx.get(ref)).data();
+    if (!current) {
+      tx.create(ref, { templeName, kind: 'temple', createdAt: FieldValue.serverTimestamp() });
+    } else if (current.kind !== 'temple' || current.templeName !== templeName) {
+      throw new HttpsError('already-exists', '다른 사찰 등록에 사용된 요청 번호입니다.');
+    } else if (current.templeDeletedAt) {
+      throw new HttpsError('failed-precondition', '이미 삭제된 사찰입니다. 목록을 새로고침해 주세요.');
+    }
+  });
 });
 
-exports.createTempleAccount = adminCall(async (data, temples) => {
+async function findUser(auth, uid) {
+  try {
+    return await auth.getUser(uid);
+  } catch (error) {
+    if (error?.code === 'auth/user-not-found') return null;
+    throw error;
+  }
+}
+
+function matchesAccount(user, uid, email) {
+  return user?.uid === uid && user.email?.toLowerCase() === email.toLowerCase()
+    && user.customClaims?.masterAdmin !== true;
+}
+
+// 인증 계정 생성에 앞서 비활성 프로필을 예약한다. 동시 삭제·재시도는 처리 중인
+// 예약을 가져갈 수 없고 함수가 강제 종료돼도 잠금이 계속 남지 않는다.
+async function reserveAccount(templeRef, ref, loginId, user) {
+  return ref.firestore.runTransaction(async (tx) => {
+    const temple = (await tx.get(templeRef)).data();
+    if (!isTemple(temple)) throw new HttpsError('not-found', '사찰을 찾을 수 없습니다.');
+    const current = (await tx.get(ref)).data();
+    const templeName = templeLabel(temple, templeRef.id);
+    const until = Date.now() + 90_000;
+    if (!current) {
+      if (user) throw new HttpsError('already-exists', '다른 계정에 사용된 요청 번호입니다.');
+      tx.create(ref, {
+        templeId: templeRef.id, templeName, loginId, isActive: false,
+        creationPending: true, creationUntil: until, createdAt: FieldValue.serverTimestamp(),
+      });
+    } else {
+      if (current.templeId !== templeRef.id || current.loginId !== loginId) {
+        throw new HttpsError('already-exists', '다른 계정 등록에 사용된 요청 번호입니다.');
+      }
+      if (current.accountDeletedAt || current.deletionPending || (!current.isActive && !current.creationPending)) {
+        throw new HttpsError('failed-precondition', '삭제 또는 비활성 처리된 계정입니다.');
+      }
+      if (current.isActive === true) return null;
+      if (current.creationUntil > Date.now()) {
+        throw new HttpsError('aborted', '계정 등록 중입니다. 잠시 후 목록을 새로고침해 주세요.');
+      }
+      tx.update(ref, { creationUntil: until });
+    }
+    return { until, templeName };
+  });
+}
+
+async function activateAccount(templeRef, ref, until) {
+  await ref.firestore.runTransaction(async (tx) => {
+    const temple = (await tx.get(templeRef)).data();
+    const profile = (await tx.get(ref)).data();
+    if (!isTemple(temple) || !profile?.creationPending || profile.creationUntil !== until
+      || profile.deletionPending || profile.accountDeletedAt || profile.templeId !== templeRef.id) {
+      throw new HttpsError('failed-precondition', '계정 등록 상태가 변경됐습니다. 목록을 새로고침해 주세요.');
+    }
+    const solapiRef = templeRef.collection('config').doc('solapi');
+    if (temple.kind !== 'temple' && !(await tx.get(solapiRef)).exists) {
+      const legacyRef = templeRef.collection('config').doc('settings');
+      const legacy = (await tx.get(legacyRef)).data()?.settings;
+      if (legacy?.solapiApiKey && legacy.solapiApiSecret) {
+        tx.set(solapiRef, {
+          solapiApiKey: legacy.solapiApiKey,
+          solapiApiSecret: legacy.solapiApiSecret,
+          solapiSenderNumber: legacy.solapiSenderNumber || '',
+          balance: temple.solapiBalance ?? null,
+        });
+      }
+    }
+    tx.update(ref, {
+      isActive: true, creationPending: false, creationUntil: 0,
+      templeName: templeLabel(temple, templeRef.id),
+    });
+    tx.update(templeRef, { updatedAt: FieldValue.serverTimestamp() });
+  });
+}
+
+exports.createTempleAccount = adminCall(async (data, temples, actor) => {
   const templeRef = temples.doc(requireId(data?.templeId));
   const loginId = requireText(data?.loginId, '아이디', 64);
   if (!LOGIN_ID_PATTERN.test(loginId)) {
@@ -56,56 +161,66 @@ exports.createTempleAccount = adminCall(async (data, temples) => {
     throw new HttpsError('invalid-argument', `초기 비밀번호는 ${MIN_PASSWORD_LENGTH}자 이상이어야 합니다.`);
   }
 
-  const temple = (await templeRef.get()).data();
-  if (!isTemple(temple)) throw new HttpsError('not-found', '사찰을 찾을 수 없습니다.');
-
   const auth = getAuth();
-  let user;
-  try {
-    user = await auth.createUser({
-      email: `${loginId}@${EMAIL_DOMAIN}`,
-      password,
-      displayName: temple.templeName,
-      emailVerified: true,
-    });
-  } catch (error) {
-    if (error?.code === 'auth/email-already-exists') {
-      throw new HttpsError('already-exists', '이미 사용 중인 아이디입니다.');
-    }
-    throw error;
+  const ref = temples.doc(operationId('member', actor, data.requestId));
+  const email = `${loginId}@${EMAIL_DOMAIN}`;
+  let user = await findUser(auth, ref.id);
+  const reservation = await reserveAccount(templeRef, ref, loginId, user);
+  if (!reservation) {
+    if (matchesAccount(user || await findUser(auth, ref.id), ref.id, email)) return;
+    throw new HttpsError('failed-precondition', '인증 계정과 등록 정보가 다릅니다. 관리자 확인이 필요합니다.');
   }
 
+  let rejected = false;
   try {
-    await temples.firestore.runTransaction(async (transaction) => {
-      const currentTemple = (await transaction.get(templeRef)).data();
-      if (!isTemple(currentTemple)) throw new HttpsError('not-found', '사찰을 찾을 수 없습니다.');
-      const solapiRef = templeRef.collection('config').doc('solapi');
-      if (currentTemple.kind !== 'temple' && !(await transaction.get(solapiRef)).exists) {
-        const legacyRef = templeRef.collection('config').doc('settings');
-        const legacy = (await transaction.get(legacyRef)).data()?.settings;
-        if (legacy?.solapiApiKey && legacy.solapiApiSecret) {
-          transaction.set(solapiRef, {
-            solapiApiKey: legacy.solapiApiKey,
-            solapiApiSecret: legacy.solapiApiSecret,
-            solapiSenderNumber: legacy.solapiSenderNumber || '',
-            balance: currentTemple.solapiBalance ?? null,
-          });
+    if (!user) {
+      try {
+        user = await auth.createUser({
+          uid: ref.id, email, password, displayName: reservation.templeName, emailVerified: true,
+        });
+      } catch (error) {
+        // 생성 응답이 유실되면 방금 예약한 UID로만 확인한다. 이메일로 기존 계정을 연결하지 않는다.
+        user = await findUser(auth, ref.id);
+        if (!user) {
+          if (error?.code === 'auth/email-already-exists') {
+            rejected = true;
+            throw new HttpsError('already-exists', '이미 사용 중인 아이디입니다.');
+          }
+          if (['auth/invalid-email', 'auth/invalid-password'].includes(error?.code)) {
+            rejected = true;
+            throw new HttpsError('invalid-argument', '아이디와 초기 비밀번호를 확인해 주세요.');
+          }
+          throw error;
         }
       }
-      transaction.create(temples.doc(user.uid), {
-        loginId,
-        templeId: templeRef.id,
-        templeName: currentTemple.templeName,
-        isActive: true,
-        createdAt: FieldValue.serverTimestamp(),
-      });
-      transaction.update(templeRef, { updatedAt: FieldValue.serverTimestamp() });
-    });
+    }
+    if (!matchesAccount(user, ref.id, email) || user.disabled) {
+      throw new HttpsError('failed-precondition', '인증 정보를 확인할 수 없어 등록을 중지했습니다.');
+    }
+    await activateAccount(templeRef, ref, reservation.until);
   } catch (error) {
-    await auth.deleteUser(user.uid).catch((cleanupError) => {
-      logger.error('Temple account rollback failed.', { uid: user.uid, error: cleanupError });
-    });
-    throw error;
+    // 저장 성공 후 응답만 누락될 수 있으므로 인증 계정은 자동 삭제하지 않는다.
+    const state = await ref.get().catch(() => null);
+    const profile = state?.data();
+    if (profile?.isActive === true && !profile.accountDeletedAt && !profile.deletionPending
+      && profile.templeId === templeRef.id && profile.loginId === loginId && matchesAccount(user, ref.id, email)) return;
+    if (profile?.creationPending && profile.creationUntil === reservation.until) {
+      try {
+        await ref.firestore.runTransaction(async (tx) => {
+          const pending = (await tx.get(ref)).data();
+          if (!pending?.creationPending || pending.creationUntil !== reservation.until ||
+            pending.isActive || pending.deletionPending || pending.accountDeletedAt) return;
+          // 인증 서비스가 확정적으로 거부한 미사용 예약만 해제한다.
+          if (rejected) tx.delete(ref);
+          else tx.update(ref, { creationUntil: 0 });
+        });
+      } catch (cleanupError) {
+        logger.error('Pending account requires review.', { uid: ref.id, code: cleanupError?.code });
+        throw new HttpsError('unavailable', '등록 상태 확인이 지연되고 있습니다. 잠시 후 목록을 새로고침해 주세요.');
+      }
+    }
+    if (error instanceof HttpsError) throw error;
+    throw new HttpsError('unavailable', '계정 등록을 확인하지 못했습니다. 같은 요청을 다시 시도하거나 목록을 새로고침해 주세요.');
   }
 });
 
@@ -117,7 +232,13 @@ exports.listTemples = adminCall(async (_, temples) => {
     if (data.kind === 'temple' || data.accountDeletedAt) continue;
     const templeId = data.templeId || doc.id;
     const accounts = accountsByTemple.get(templeId) || [];
-    accounts.push({ uid: doc.id, loginId: data.loginId || doc.id, isActive: data.isActive === true });
+    accounts.push({
+      uid: doc.id,
+      loginId: label(data.loginId) || doc.id,
+      isActive: data.isActive === true,
+      creationPending: data.creationPending === true && !data.deletionPending,
+      deletionPending: data.deletionPending === true,
+    });
     accountsByTemple.set(templeId, accounts);
   }
 
@@ -133,7 +254,7 @@ exports.listTemples = adminCall(async (_, temples) => {
       const balance = config ? config.balance : data.solapiBalance;
       return {
         id: doc.id,
-        name: data.templeName || data.loginId || doc.id,
+        name: templeLabel(data, doc.id),
         solapiBalance: typeof balance === 'number' ? balance : null,
         accounts: (accountsByTemple.get(doc.id) || []).sort((a, b) => a.loginId.localeCompare(b.loginId)),
       };
@@ -145,10 +266,7 @@ exports.deleteTempleAccount = adminCall(async (data, temples) => {
   const uid = requireId(data?.uid);
   const ref = temples.doc(uid);
   const auth = getAuth();
-  const user = await auth.getUser(uid).catch((error) => {
-    if (error?.code !== 'auth/user-not-found') throw error;
-    return null;
-  });
+  const user = await findUser(auth, uid);
   if (user?.customClaims?.masterAdmin === true) {
     throw new HttpsError('failed-precondition', '마스터 관리자 계정은 삭제할 수 없습니다.');
   }
@@ -157,14 +275,22 @@ exports.deleteTempleAccount = adminCall(async (data, temples) => {
   const exists = await temples.firestore.runTransaction(async (transaction) => {
     const profile = (await transaction.get(ref)).data();
     if (!profile || profile.kind === 'temple' || profile.accountDeletedAt) return false;
-    transaction.update(ref, { isActive: false });
+    if (profile.creationPending) {
+      if (profile.creationUntil > Date.now()) {
+        throw new HttpsError('aborted', '계정 등록 중입니다. 잠시 후 다시 시도해 주세요.');
+      }
+      if (user && !matchesAccount(user, uid, `${profile.loginId}@${EMAIL_DOMAIN}`)) {
+        throw new HttpsError('failed-precondition', '등록 정보가 다른 인증 계정은 삭제할 수 없습니다.');
+      }
+    }
+    transaction.update(ref, { isActive: false, deletionPending: true });
     return true;
   });
   if (!exists) return;
   await auth.deleteUser(uid).catch((error) => {
     if (error?.code !== 'auth/user-not-found') throw error;
   });
-  await ref.update({ accountDeletedAt: FieldValue.serverTimestamp() });
+  await ref.update({ accountDeletedAt: FieldValue.serverTimestamp(), deletionPending: false, creationPending: false });
 });
 
 exports.deleteTemple = adminCall(async (data, temples) => {

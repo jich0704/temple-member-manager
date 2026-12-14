@@ -22,7 +22,7 @@ const previewActions: TempleAdminActions = {
   },
   createTempleAccount: async ({ templeId, loginId }) => {
     if (temples.some((temple) => temple.accounts.some((account) => account.loginId.toLowerCase() === loginId.toLowerCase()))) {
-      throw new Error('이미 사용 중인 아이디입니다.');
+      throw Object.assign(new Error('이미 사용 중인 아이디입니다.'), { code: 'functions/already-exists' });
     }
     const account = { uid: crypto.randomUUID(), loginId, isActive: true };
     temples = temples.map((temple) => temple.id === templeId

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Dialog } from 'radix-ui';
 import { Landmark, LogOut, Plus, RefreshCw, Trash2, UserRound, Wallet } from 'lucide-react';
 import {
@@ -27,7 +27,7 @@ type Action =
   | { kind: 'add-temple' }
   | { kind: 'add-account'; temple: ManagedTemple }
   | { kind: 'delete-temple'; temple: ManagedTemple }
-  | { kind: 'delete-account'; uid: string; loginId: string };
+  | { kind: 'delete-account'; temple: ManagedTemple; uid: string; loginId: string };
 
 const titles = {
   'add-temple': '사찰 추가',
@@ -37,55 +37,103 @@ const titles = {
 };
 
 function errorMessage(error: unknown, fallback: string) {
-  return error instanceof Error && error.message !== 'internal' ? error.message : fallback;
+  if (!(error instanceof Error)) return fallback;
+  const message = error.message.replace(/\s*\[\d{3}\]$/, '').trim();
+  return message && !/^(internal|unavailable|unknown|deadline.exceeded)$/i.test(message) ? message : fallback;
+}
+
+function TempleId({ id }: { id: string }) {
+  return (
+    <span className="mt-1 block text-xs text-slate-600">
+      사찰 ID <bdi className="break-all font-mono">{id}</bdi>
+    </span>
+  );
 }
 
 export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }: Props) => {
   const [temples, setTemples] = useState<ManagedTemple[]>([]);
   const [loading, setLoading] = useState(true);
   const [listError, setListError] = useState('');
+  const [saved, setSaved] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
   const [action, setAction] = useState<Action | null>(null);
   const [saving, setSaving] = useState(false);
   const [actionError, setActionError] = useState('');
+  const [unconfirmed, setUnconfirmed] = useState(false);
+  const refreshVersion = useRef(0);
+  const submitting = useRef(false);
+  const requestIds = useRef(new Map<string, string>());
+  const changesLocked = loading || saving || !!listError;
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (deletionNotice = '') => {
+    const version = ++refreshVersion.current;
     setLoading(true);
-    setListError('');
+    setDeleteError(deletionNotice);
     try {
       const result = await actions.listTemples();
+      if (version !== refreshVersion.current) return;
       setTemples(result.temples);
+      setListError('');
+      setSaved(false);
     } catch (error) {
-      setListError(errorMessage(error, '사찰 목록을 불러오지 못했습니다.'));
+      if (version === refreshVersion.current) {
+        setListError(errorMessage(error, '네트워크 연결을 확인해 주세요.'));
+      }
     } finally {
-      setLoading(false);
+      if (version === refreshVersion.current) setLoading(false);
     }
   }, [actions]);
 
-  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    void refresh();
+    return () => { refreshVersion.current++; };
+  }, [refresh]);
 
   const openAction = (next: Action) => {
+    if (changesLocked) return;
+    requestIds.current.clear();
+    setUnconfirmed(false);
+    setDeleteError('');
     setActionError('');
     setAction(next);
   };
 
+  // 대화상자 안에서 같은 사찰명 또는 아이디를 재시도할 때만 같은 요청으로 처리한다.
+  const requestIdFor = (target: string) => {
+    const id = requestIds.current.get(target) ?? crypto.randomUUID();
+    requestIds.current.set(target, id);
+    return id;
+  };
+
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!action || saving) return;
+    if (!action || changesLocked || submitting.current) return;
     const values = new FormData(event.currentTarget);
+    const version = refreshVersion.current;
+    submitting.current = true;
     setSaving(true);
     setActionError('');
     try {
       switch (action.kind) {
-        case 'add-temple':
-          await actions.createTemple(String(values.get('templeName') ?? '').trim());
+        case 'add-temple': {
+          const name = String(values.get('templeName') ?? '').trim();
+          if (!name) {
+            setActionError('사찰명을 입력해 주세요.');
+            return;
+          }
+          await actions.createTemple(name, requestIdFor(name));
           break;
-        case 'add-account':
+        }
+        case 'add-account': {
+          const loginId = String(values.get('loginId') ?? '').trim();
           await actions.createTempleAccount({
             templeId: action.temple.id,
-            loginId: String(values.get('loginId') ?? '').trim(),
+            loginId,
             password: String(values.get('password') ?? ''),
+            requestId: requestIdFor(loginId),
           });
           break;
+        }
         case 'delete-temple':
           await actions.deleteTemple(action.temple.id);
           break;
@@ -93,11 +141,27 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
           await actions.deleteTempleAccount(action.uid);
           break;
       }
+      if (version !== refreshVersion.current) return;
       setAction(null);
+      setSaved(true);
       await refresh();
     } catch (error) {
-      setActionError(errorMessage(error, '변경을 완료하지 못했습니다. 잠시 후 다시 시도해 주세요.'));
+      if (version !== refreshVersion.current) return;
+      if (action.kind === 'delete-account' || action.kind === 'delete-temple') {
+        setAction(null);
+        const detail = errorMessage(error, '삭제 결과를 확인하지 못했습니다.');
+        const retry = action.kind === 'delete-account'
+          ? `‘${action.loginId}’ 계정이 비활성 또는 삭제 대기 상태로 남아 있으면 삭제를 다시 시도해 주세요.`
+          : '목록에 사찰이 남아 있다면 소속 계정을 확인한 뒤 삭제를 다시 시도해 주세요.';
+        await refresh(`${detail} ${retry}`);
+      } else {
+        const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
+        const rejected = /^(functions\/)?(invalid-argument|already-exists|permission-denied|unauthenticated|not-found|failed-precondition)$/.test(code);
+        setUnconfirmed(!rejected);
+        setActionError(errorMessage(error, '추가 결과를 확인하지 못했습니다.'));
+      }
     } finally {
+      submitting.current = false;
       setSaving(false);
     }
   };
@@ -125,13 +189,20 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
             <Button variant="outline" disabled={loading || saving} onClick={() => void refresh()}>
               <RefreshCw className={loading ? 'animate-spin' : undefined} /> 새로고침
             </Button>
-            <Button disabled={loading || saving} onClick={() => openAction({ kind: 'add-temple' })}>
+            <Button disabled={changesLocked} onClick={() => openAction({ kind: 'add-temple' })}>
               <Plus /> 사찰 추가
             </Button>
           </div>
         </div>
 
-        {listError && <p role="alert" className="mb-4 rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700">{listError}</p>}
+        {deleteError && <p role="alert" className="mb-4 break-words rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700">{deleteError}</p>}
+        {listError && (
+          <p role="alert" className="mb-4 break-words rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700">
+            {saved && <strong>변경 사항을 저장했습니다. </strong>}
+            최신 사찰 목록을 불러오지 못했습니다. {listError}
+            <span className="mt-1 block">새로고침으로 목록을 확인한 뒤 추가하거나 삭제할 수 있습니다.</span>
+          </p>
+        )}
         {temples.length === 0 && !listError && (
           <p role="status" className="rounded-xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-600">
             {loading ? '사찰 목록을 불러오는 중입니다.' : '등록된 사찰이 없습니다.'}
@@ -142,8 +213,9 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
           {temples.map((temple) => (
             <section key={temple.id} className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
               <div className="flex flex-wrap items-start justify-between gap-4 px-5 py-4">
-                <div className="min-w-0">
+                <div className="min-w-0 max-w-full">
                   <h2 className="break-words text-lg font-semibold">{temple.name}</h2>
+                  <TempleId id={temple.id} />
                   <p className="mt-1 flex items-center gap-2 text-sm text-slate-600">
                     <Wallet aria-hidden className="size-4" />
                     솔라피 잔액
@@ -153,11 +225,11 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
                   </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  <Button variant="outline" size="sm" disabled={loading || saving} onClick={() => openAction({ kind: 'add-account', temple })}>
+                  <Button variant="outline" size="sm" disabled={changesLocked} onClick={() => openAction({ kind: 'add-account', temple })}>
                     <Plus /> 계정 추가
                   </Button>
                   <Button variant="ghost" size="sm" className="text-red-700 hover:text-red-800"
-                    disabled={loading || saving || temple.accounts.length > 0}
+                    disabled={changesLocked || temple.accounts.length > 0}
                     onClick={() => openAction({ kind: 'delete-temple', temple })}>
                     사찰 삭제
                   </Button>
@@ -170,12 +242,17 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
                       <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
                         <UserRound aria-hidden className="size-4 shrink-0 text-slate-400" />
                         <span className="break-all font-medium">{member.loginId}</span>
-                        {!member.isActive && <span className="text-xs text-slate-500">비활성</span>}
+                        {(!member.isActive || member.creationPending || member.deletionPending) && <span className="text-xs text-slate-500">비활성</span>}
+                        {member.deletionPending ? (
+                          <span className="text-xs text-amber-800">삭제 대기 · 삭제를 다시 시도해 주세요.</span>
+                        ) : member.creationPending && (
+                          <span className="text-xs text-amber-800">생성 대기 · 계정을 삭제한 뒤 다시 등록할 수 있습니다.</span>
+                        )}
                       </div>
                       <Button variant="ghost" size="sm" className="text-red-700 hover:text-red-800"
-                        aria-label={`${member.loginId} 계정 삭제`} disabled={loading || saving}
-                        onClick={() => openAction({ kind: 'delete-account', uid: member.uid, loginId: member.loginId })}>
-                        <Trash2 /> 삭제
+                        aria-label={`${member.loginId} 계정 삭제`} disabled={changesLocked}
+                        onClick={() => openAction({ kind: 'delete-account', temple, uid: member.uid, loginId: member.loginId })}>
+                        <Trash2 /> {member.deletionPending ? '삭제 재시도' : '삭제'}
                       </Button>
                     </li>
                   ))}
@@ -188,49 +265,57 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
         </div>
       </main>
 
-      <Dialog.Root open={action !== null} onOpenChange={(open) => { if (!open && !saving) setAction(null); }}>
+      <Dialog.Root open={action !== null} onOpenChange={(open) => {
+        if (open || submitting.current) return;
+        setAction(null);
+        if (unconfirmed) void refresh();
+      }}>
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 bg-slate-950/40" />
           {action && (
-            <Dialog.Content className="fixed left-1/2 top-1/2 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-xl bg-white p-6 shadow-xl"
+            <Dialog.Content className="fixed left-1/2 top-1/2 max-h-[90vh] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 overflow-y-auto break-words rounded-xl bg-white p-6 shadow-xl"
               aria-describedby={action.kind === 'add-temple' ? undefined : 'temple-action-description'}>
               <Dialog.Title className="mb-3 text-lg font-semibold">{titles[action.kind]}</Dialog.Title>
               <form onSubmit={submit} className="space-y-4">
                 {action.kind === 'add-temple' && (
                   <label className="block space-y-1.5 text-sm font-medium">
                     <span>사찰명</span>
-                    <Input name="templeName" required maxLength={100} />
+                    <Input name="templeName" required maxLength={100} readOnly={saving || unconfirmed} />
                   </label>
+                )}
+                {action.kind !== 'add-temple' && (
+                  <Dialog.Description id="temple-action-description" className="text-sm text-slate-600">
+                    <strong>{action.temple.name}</strong>
+                    {action.kind === 'delete-temple' && ' 사찰을 목록에서 삭제할까요?'}
+                    <TempleId id={action.temple.id} />
+                    {action.kind === 'delete-account' && (
+                      <span className="mt-3 block"><strong>{action.loginId}</strong> 계정을 삭제하면 이 아이디의 로그인 권한이 사라집니다.</span>
+                    )}
+                  </Dialog.Description>
                 )}
                 {action.kind === 'add-account' && (
                   <>
-                    <Dialog.Description id="temple-action-description" className="text-sm text-slate-600">{action.temple.name}</Dialog.Description>
                     <label className="block space-y-1.5 text-sm font-medium">
                       <span>아이디</span>
                       <Input name="loginId" required minLength={3} maxLength={64} pattern={'[A-Za-z0-9._\\-]{3,64}'}
-                        placeholder="영문, 숫자, 점, 밑줄, 하이픈" autoComplete="off" />
+                        placeholder="영문, 숫자, 점, 밑줄, 하이픈" autoComplete="off" readOnly={saving || unconfirmed} />
                     </label>
                     <label className="block space-y-1.5 text-sm font-medium">
                       <span>초기 비밀번호</span>
-                      <Input name="password" type="password" required minLength={6} placeholder="6자 이상" autoComplete="new-password" />
+                      <Input name="password" type="password" required minLength={6} placeholder="6자 이상" autoComplete="new-password" readOnly={saving || unconfirmed} />
                     </label>
                   </>
                 )}
-                {action.kind === 'delete-account' && (
-                  <Dialog.Description id="temple-action-description" className="text-sm text-slate-600">
-                    <strong>{action.loginId}</strong> 계정을 삭제하면 이 아이디의 로그인 권한이 사라집니다.
-                  </Dialog.Description>
-                )}
-                {action.kind === 'delete-temple' && (
-                  <Dialog.Description id="temple-action-description" className="text-sm text-slate-600">
-                    <strong>{action.temple.name}</strong> 사찰을 목록에서 삭제할까요?
-                  </Dialog.Description>
-                )}
                 {actionError && <p role="alert" className="text-sm text-red-700">{actionError}</p>}
+                {unconfirmed && (
+                  <p className="text-sm text-amber-800">
+                    추가 결과가 확인되지 않았습니다. 같은 내용으로 다시 시도하거나 창을 닫고 새로고침된 목록을 확인해 주세요.
+                  </p>
+                )}
                 <div className="flex justify-end gap-2">
-                  <Dialog.Close asChild><Button type="button" variant="outline" disabled={saving}>취소</Button></Dialog.Close>
-                  <Button type="submit" disabled={saving} variant={deleting ? 'destructive' : 'default'}>
-                    {saving ? '처리 중…' : deleting ? '삭제' : '추가'}
+                  <Dialog.Close asChild><Button type="button" variant="outline" disabled={saving}>{unconfirmed ? '닫기' : '취소'}</Button></Dialog.Close>
+                  <Button type="submit" disabled={changesLocked} variant={deleting ? 'destructive' : 'default'}>
+                    {saving ? '처리 중…' : deleting ? '삭제' : unconfirmed ? '다시 시도' : '추가'}
                   </Button>
                 </div>
               </form>

@@ -42,6 +42,10 @@ export const SolapiSetupModal = ({ isOpen, onClose, settings, onSaveSettings, on
       return;
     }
 
+    if (!/^\d{8,12}$/.test(senderNumber.replace(/[\s()-]/g, ''))) {
+      setErrorMsg('솔라피에 등록된 발신번호를 확인해 주세요.');
+      return;
+    }
     setIsChecking(true);
     setErrorMsg('');
 

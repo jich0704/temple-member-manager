@@ -1,7 +1,9 @@
-import { AlertTriangle, CheckCircle2, Database, FolderOpen, RefreshCcw, X, Loader2, Trash2, Eye, EyeOff, Info } from 'lucide-react';
+import { AlertTriangle, Database, FolderOpen, RefreshCcw, X, Loader2, Trash2, Eye, EyeOff, Info } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Button } from './button';
 import { Input } from './input';
+import { UpdateCheckNotice } from './updateCheckNotice';
+import type { UpdateCheck } from '../../hooks/useUpdateCheck';
 
 interface MdbSyncConfig {
   filePath?: string;
@@ -13,6 +15,7 @@ interface MdbSyncConfig {
 }
 
 interface MdbSyncStatus {
+  canSend?: boolean;
   state: 'idle' | 'syncing' | 'error';
   message: string;
   syncedAt?: string;
@@ -26,6 +29,7 @@ interface Props {
   onClose: () => void;
   onSynced: (options?: { clear?: boolean }) => void | Promise<void>;
   hasMembers: boolean;
+  updateCheck: UpdateCheck;
 }
 
 const defaultStatus: MdbSyncStatus = {
@@ -33,7 +37,7 @@ const defaultStatus: MdbSyncStatus = {
   message: 'MDB 동기화 대기 중',
 };
 
-export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers }: Props) => {
+export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers, updateCheck }: Props) => {
   const [config, setConfig] = useState<MdbSyncConfig>({
     filePath: '',
     password: '',
@@ -42,6 +46,8 @@ export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers }: Props) =
     updateScanIntervalSeconds: 300,
   });
   const [status, setStatus] = useState<MdbSyncStatus>(defaultStatus);
+  const [savedPath, setSavedPath] = useState('');
+  const [loading, setLoading] = useState(true);
   const [isBusy, setIsBusy] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [message, setMessage] = useState('');
@@ -58,9 +64,14 @@ export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers }: Props) =
       return;
     }
 
+    let disposed = false;
+    setLoading(true);
+    setMessage('');
     let unsubscribe: (() => void) | undefined;
     const load = async () => {
       const saved = await window.api.getMdbConfig();
+      if (disposed) return;
+      setSavedPath(saved.filePath || '');
       setConfig({
         ...saved,
         password: '',
@@ -68,32 +79,39 @@ export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers }: Props) =
         updateScanIntervalSeconds: saved.updateScanIntervalSeconds || 300,
       });
       const currentStatus = await window.api.getMdbSyncStatus();
-      if (currentStatus && currentStatus.state === 'error') {
-        setStatus({ ...currentStatus, state: 'idle', message: '', error: '' });
-      } else {
-        setStatus(currentStatus || defaultStatus);
-      }
-      unsubscribe = window.api.onMdbSyncStatus((nextStatus) => {
-        setStatus(nextStatus);
-        if (nextStatus.state === 'idle' && nextStatus.rowCount !== undefined) {
-          onSynced();
-        }
-      });
+      if (disposed) return;
+      setStatus(currentStatus || defaultStatus);
+      unsubscribe = window.api.onMdbSyncStatus(setStatus);
+      setLoading(false);
     };
 
-    load();
+    void load().catch(() => {
+      if (!disposed) setStatus({ state: 'error', message: 'MDB 설정을 읽지 못했습니다. 창을 다시 열어 주세요.' });
+    });
     return () => {
+      disposed = true;
       if (unsubscribe) unsubscribe();
     };
-  }, [hasMdbApi, isOpen, onSynced]);
+  }, [hasMdbApi, isOpen]);
 
   if (!isOpen) return null;
 
   const handleSelectFile = async () => {
     if (!hasMdbApi) return;
-    const selected = await window.api.selectMdbFile();
-    if (!selected) return;
-    setConfig((prev) => ({ ...prev, ...selected, password: prev.password || '' }));
+    setIsBusy(true);
+    try {
+      const selected = await window.api.selectMdbFile();
+      if (!selected) return;
+      setConfig((prev) => ({
+        ...prev, filePath: selected.filePath, hasPassword: selected.hasPassword,
+        password: prev.filePath === selected.filePath ? prev.password : '',
+      }));
+      setMessage('전체 동기화가 완료되면 선택한 파일을 연결합니다.');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : '파일을 선택하지 못했습니다.');
+    } finally {
+      setIsBusy(false);
+    }
   };
 
   const handleSave = async () => {
@@ -101,8 +119,10 @@ export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers }: Props) =
     setIsBusy(true);
     try {
       const saved = await window.api.saveMdbConfig(config);
-      setConfig((prev) => ({ ...prev, ...saved }));
+      setConfig({ ...saved, password: '' });
       setMessage('설정을 저장했습니다.');
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : '설정을 저장하지 못했습니다.');
     } finally {
       setIsBusy(false);
     }
@@ -110,16 +130,23 @@ export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers }: Props) =
 
   const handleInitialSync = async () => {
     if (!hasMdbApi) return;
+    if (hasMembers && !confirm('선택한 MDB 파일의 회원으로 현재 명단을 교체할까요? 앱에서만 수정한 내용과 엑셀 명단이 교체됩니다. 교체 직전 명단 한 세대를 이 사찰의 DB에 보관합니다. 원본 파일은 변경하지 않습니다.')) return;
+    const session = window.api.sessionId();
     setIsBusy(true);
     setMessage('');
     try {
-      const saved = await window.api.saveMdbConfig(config);
-      setConfig((prev) => ({ ...prev, ...saved }));
       const result = await window.api.syncMdbNow(config);
+      if (!session || window.api.sessionId() !== session) return;
       if (result.ok) {
-        setMessage(`동기화 완료: ${result.rowCount?.toLocaleString() || 0}건`);
+        setSavedPath(config.filePath || '');
+        setConfig(prev => ({ ...prev, hasPassword: Boolean(prev.password || prev.hasPassword), password: '' }));
+        setMessage(result.warning || `동기화 완료 ${result.rowCount?.toLocaleString() || 0}건`);
         await onSynced();
+      } else {
+        setMessage(result.error || '동기화에 실패했습니다.');
       }
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : '명단을 확인하지 못했습니다.');
     } finally {
       setIsBusy(false);
     }
@@ -128,18 +155,22 @@ export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers }: Props) =
   const handleClearData = async () => {
     if (!hasMdbApi || !window.api.clearMdbData) return;
     if (!confirm('현재 화면의 회원 데이터를 모두 초기화하고 MDB 연동을 해제하시겠습니까? 원본 MDB 파일은 수정되지 않습니다. (이 작업은 되돌릴 수 없습니다)')) return;
+    const session = window.api.sessionId();
     
     setIsBusy(true);
     try {
       const result = await window.api.clearMdbData();
+      if (!session || window.api.sessionId() !== session) return;
       if (result.ok) {
-        setMessage('화면 데이터가 초기화되고 MDB 연동이 해제되었습니다.');
+        setSavedPath('');
+        setMessage(result.warning || '화면 데이터가 초기화되고 MDB 연동이 해제되었습니다.');
         setConfig((prev) => ({ ...prev, filePath: '', password: '', hasPassword: false, enabled: false }));
-        await window.api.saveMdbConfig({ filePath: '', password: '', enabled: false });
         await onSynced({ clear: true });
       } else {
         setMessage(result.error || '데이터 초기화에 실패했습니다.');
       }
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : '초기화 상태를 확인하지 못했습니다.');
     } finally {
       setIsBusy(false);
     }
@@ -151,11 +182,12 @@ export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers }: Props) =
       ? 'border-blue-200 bg-blue-50 text-blue-700'
       : 'border-emerald-200 bg-emerald-50 text-emerald-700';
 
-  const isInitialSetup = !hasMembers || !config.filePath;
+  const isInitialSetup = !hasMembers || !savedPath || savedPath !== config.filePath;
+  const disabled = isBusy || loading || !hasMdbApi || status.state === 'syncing' || updateCheck.checking;
 
   return (
     <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-[220] flex items-center justify-center p-4">
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden">
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl max-h-[calc(100vh-2rem)] overflow-y-auto">
         <div className="px-6 py-4 border-b flex items-center justify-between bg-slate-50 rounded-t-2xl">
           <div className="flex items-center gap-2">
             <Database className="w-5 h-5 text-slate-700" />
@@ -201,14 +233,20 @@ export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers }: Props) =
               </div>
             )}
           </div>
-          <Button variant="ghost" size="icon" className="h-8 w-8" onClick={onClose}>
+          <Button variant="ghost" size="icon" className="h-8 w-8" onClick={onClose} disabled={isBusy}>
             <X className="w-4 h-4" />
           </Button>
         </div>
 
         <div className="p-6 space-y-5">
           {/* 상태 알림창 */}
-          {status.state !== 'idle' && (
+          <UpdateCheckNotice check={updateCheck} details disabled={isBusy || loading || status.state === 'syncing'} />
+          {status.state === 'idle' && status.canSend === false && !updateCheck.pending && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
+              MDB 수정 보정이 끝날 때까지 문자 발송을 보류합니다.
+            </div>
+          )}
+          {status.state !== 'idle' && (!updateCheck.pending || isBusy || status.message !== updateCheck.result?.message) && (
             <div className={`border rounded-lg px-4 py-3 flex items-start gap-3 ${statusTone}`}>
               {status.state === 'error' ? <AlertTriangle className="w-5 h-5 mt-0.5" /> : <Loader2 className="w-5 h-5 mt-0.5 animate-spin" />}
               <div className="text-sm">
@@ -231,7 +269,7 @@ export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers }: Props) =
                   <label className="text-sm font-semibold text-slate-700">MDB 파일 위치</label>
                   <div className="flex gap-2">
                     <Input value={config.filePath || ''} readOnly placeholder="각 PC에서 사용하는 MDB 파일을 선택해 주세요." />
-                    <Button type="button" variant="outline" className="gap-2 shrink-0" onClick={handleSelectFile} disabled={!hasMdbApi || (!isInitialSetup && isBusy)}>
+                    <Button type="button" variant="outline" className="gap-2 shrink-0" onClick={handleSelectFile} disabled={disabled}>
                       <FolderOpen className="w-4 h-4" />
                       선택
                     </Button>
@@ -307,23 +345,22 @@ export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers }: Props) =
         {(!isBusy || !isInitialSetup) && (
           <div className="px-6 py-4 bg-slate-50 border-t flex flex-wrap justify-between items-center gap-2">
             {!isInitialSetup ? (
-              <Button variant="ghost" onClick={handleClearData} disabled={isBusy || !hasMdbApi} className="text-red-500 hover:text-red-600 hover:bg-red-50 gap-2 font-medium">
+              <Button variant="ghost" onClick={handleClearData} disabled={disabled} className="text-red-500 hover:text-red-600 hover:bg-red-50 gap-2 font-medium">
                 <Trash2 className="w-4 h-4" />
                 데이터 초기화
               </Button>
             ) : <div />}
             
             <div className="flex gap-2">
-              {!isInitialSetup ? (
-                <Button className="bg-slate-900" onClick={handleSave} disabled={isBusy || !hasMdbApi}>
+              {!isInitialSetup && (
+                <Button variant="outline" onClick={handleSave} disabled={disabled}>
                   설정 저장
                 </Button>
-              ) : (
-                <Button className="gap-2 bg-slate-900 font-medium" onClick={handleInitialSync} disabled={isBusy || !hasMdbApi || !config.filePath}>
-                  <RefreshCcw className="w-4 h-4" />
-                  초기 동기화 시작
-                </Button>
               )}
+              <Button className="gap-2 bg-slate-900 font-medium" onClick={handleInitialSync} disabled={disabled || !config.filePath}>
+                <RefreshCcw className="w-4 h-4" />
+                {hasMembers ? '전체 동기화' : '초기 동기화 시작'}
+              </Button>
             </div>
           </div>
         )}

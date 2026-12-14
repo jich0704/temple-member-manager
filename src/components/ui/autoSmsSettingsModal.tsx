@@ -1,6 +1,7 @@
 import { X, Save, Clock, MessageSquare, AlertCircle, Info, Loader2 } from 'lucide-react';
 import { useState, useEffect } from 'react';
 import { Button } from './button';
+import { template } from '../../../electron/services/smsDefaults.json';
 
 export interface AutoSmsRule {
   type: '1month' | '2weeks' | '1week';
@@ -18,6 +19,7 @@ export interface AutoSmsConfig {
 
 interface AutoSmsSettingsModalProps {
   isOpen: boolean;
+  updatePending?: boolean;
   onClose: () => void;
   locations?: string[];
 }
@@ -26,51 +28,62 @@ const DEFAULT_CONFIG: AutoSmsConfig = {
   enabled: false,
   time: '10:00',
   rules: [
-    { type: '1month', enabled: false, template: '[만료 1개월 전 안내]\n{대주}님, 인등 만료가 한 달 남았습니다.' },
-    { type: '2weeks', enabled: false, template: '[만료 2주 전 안내]\n{대주}님, 인등 만료가 2주 남았습니다.' },
-    { type: '1week',  enabled: false, template: '[만료 1주 전 안내]\n{대주}님, 인등 만료가 1주 남았습니다.' },
+    { type: '1month', enabled: false, template },
+    { type: '2weeks', enabled: false, template },
+    { type: '1week',  enabled: false, template },
   ],
   locationEnabled: {},
 };
 
 const getLabel = (type: string) => {
   switch (type) {
-    case '1month': return '1개월 전 (약 30일)';
-    case '2weeks': return '2주 전 (약 14일)';
-    case '1week':  return '1주 전 (약 7일)';
+    case '1month': return '만료 15~30일 전';
+    case '2weeks': return '만료 8~14일 전';
+    case '1week':  return '만료 7일 전~당일';
     default: return '';
   }
 };
 
-export const AutoSmsSettingsModal = ({ isOpen, onClose, locations = [] }: AutoSmsSettingsModalProps) => {
+export const AutoSmsSettingsModal = ({ isOpen, onClose, locations = [], updatePending = false }: AutoSmsSettingsModalProps) => {
   const [config, setConfig] = useState<AutoSmsConfig>(DEFAULT_CONFIG);
-  const [isLoading, setIsLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [showKeys, setShowKeys] = useState(false);
   const [activeTab, setActiveTab] = useState<'global' | 'location'>('global');
 
   useEffect(() => {
     if (!isOpen) return;
-    setIsLoading(true);
-    setActiveTab('global');
-    if (window.api?.getAutoSmsConfig) {
-      window.api.getAutoSmsConfig().then(data => {
-        if (data) setConfig({ ...DEFAULT_CONFIG, ...data, locationEnabled: data.locationEnabled || {} });
-      }).finally(() => setIsLoading(false));
-    } else {
-      setIsLoading(false);
-    }
+    let cancelled = false;
+    const read = async () => {
+      try {
+        const data = await window.api.getAutoSmsConfig();
+        if (data && !cancelled) setConfig({ ...DEFAULT_CONFIG, ...data, locationEnabled: data.locationEnabled || {} });
+      } catch {
+        if (!cancelled) setLoadFailed(true);
+      } finally {
+        if (!cancelled) setIsLoading(false);
+      }
+    };
+    void read();
+    return () => { cancelled = true; };
   }, [isOpen]);
 
   if (!isOpen) return null;
 
   const handleSave = async () => {
+    if (isLoading || loadFailed || isSaving || (updatePending && config.enabled)) return;
     setIsSaving(true);
-    if (window.api?.saveAutoSmsConfig) {
-      await window.api.saveAutoSmsConfig(config);
+    setSaveFailed(false);
+    try {
+      if (await window.api.saveAutoSmsConfig(config)) onClose();
+      else setSaveFailed(true);
+    } catch {
+      setSaveFailed(true);
+    } finally {
+      setIsSaving(false);
     }
-    setIsSaving(false);
-    onClose();
   };
 
   const updateRule = (index: number, updates: Partial<AutoSmsRule>) => {
@@ -90,7 +103,7 @@ export const AutoSmsSettingsModal = ({ isOpen, onClose, locations = [] }: AutoSm
   const isLocEnabled = (loc: string) =>
     config.locationEnabled?.[loc] === true;
 
-  const MACRO_KEYS = ['{대주}', '{위치명}', '{신도번호}', '{휴대폰}', '{최종납부월}', '{생일}'];
+  const MACRO_KEYS = ['{대주}', '{위치명}', '{신도번호}', '{휴대폰}', '{최종납부월}', '{만료일}', '{남은일수}', '{생일}'];
 
   return (
     <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[500] flex items-center justify-center p-4 animate-in fade-in duration-200">
@@ -107,7 +120,7 @@ export const AutoSmsSettingsModal = ({ isOpen, onClose, locations = [] }: AutoSm
               <p className="text-sm text-slate-500">매일 지정된 시간에 조건에 맞는 회원에게 문자를 자동 전송합니다.</p>
             </div>
           </div>
-          <Button variant="ghost" size="icon" onClick={onClose} className="hover:bg-slate-200">
+          <Button variant="ghost" size="icon" onClick={onClose} disabled={isSaving} className="hover:bg-slate-200">
             <X className="w-5 h-5 text-slate-500" />
           </Button>
         </div>
@@ -130,7 +143,9 @@ export const AutoSmsSettingsModal = ({ isOpen, onClose, locations = [] }: AutoSm
         </div>
 
         {/* Content */}
-        {isLoading ? (
+        {loadFailed ? (
+          <p role="alert" className="p-6 text-sm text-red-700">기존 자동 발송 설정을 읽지 못했습니다. 창을 닫고 다시 확인해 주세요.</p>
+        ) : isLoading ? (
           <div className="flex-1 flex items-center justify-center">
             <div className="relative w-10 h-10">
               <div className="absolute inset-0 rounded-full border-4 border-slate-200" />
@@ -146,8 +161,8 @@ export const AutoSmsSettingsModal = ({ isOpen, onClose, locations = [] }: AutoSm
                 <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex items-start gap-3">
                   <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
                   <div className="text-sm text-amber-800 leading-relaxed">
-                    <strong>주의사항:</strong> 이 프로그램이 실행되어 있을 때만 자동 발송이 작동합니다.<br/>
-                    지정된 시간에 프로그램이 꺼져 있었다면, <strong>당일 프로그램 실행 시 즉시 밀린 문자가 발송</strong>됩니다.
+                    예약 시간이 지나 로그인하면 당일 발송을 시작합니다. 수신 미동의 회원은 제외합니다.<br/>
+                    접수 실패 대상이 확인되면 당일 15분 후 한 번 재시도합니다. 결과가 불분명하면 다시 보내지 않습니다.
                   </div>
                 </div>
 
@@ -162,6 +177,7 @@ export const AutoSmsSettingsModal = ({ isOpen, onClose, locations = [] }: AutoSm
                       type="checkbox"
                       className="sr-only peer"
                       checked={config.enabled}
+                      disabled={updatePending && !config.enabled}
                       onChange={(e) => setConfig({ ...config, enabled: e.target.checked })}
                     />
                     <div className="w-14 h-7 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-6 after:w-6 after:transition-all peer-checked:bg-indigo-600"></div>
@@ -181,7 +197,7 @@ export const AutoSmsSettingsModal = ({ isOpen, onClose, locations = [] }: AutoSm
                         onChange={(e) => setConfig({ ...config, time: e.target.value })}
                         className="px-3 py-2 border border-slate-300 rounded-lg shadow-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none"
                       />
-                      <span className="ml-3 text-sm text-slate-500">해당 시간에 매일 한 번 체크하여 발송합니다.</span>
+                      <span className="ml-3 text-sm text-slate-500">각 기간에 한 번씩 발송합니다.</span>
                     </div>
 
                     {/* 조건별 메시지 */}
@@ -277,9 +293,11 @@ export const AutoSmsSettingsModal = ({ isOpen, onClose, locations = [] }: AutoSm
         )}
 
         {/* Footer */}
+        {updatePending && <p role="status" className="px-6 py-3 text-sm text-amber-900">명단 검사 중에는 자동 문자 발송을 보류합니다. 지금은 자동 발송을 끈 상태로만 저장할 수 있습니다.</p>}
+        {saveFailed && <p role="alert" className="px-6 py-3 text-sm text-red-700">설정을 저장하지 못했습니다. 다시 시도해 주세요.</p>}
         <div className="px-6 py-4 bg-slate-50 border-t border-slate-100 flex items-center justify-end gap-2 shrink-0">
           <Button variant="ghost" onClick={onClose} disabled={isSaving || isLoading}>취소</Button>
-          <Button onClick={handleSave} disabled={isSaving || isLoading} className="bg-indigo-600 hover:bg-indigo-700 w-24">
+          <Button onClick={handleSave} disabled={isSaving || isLoading || loadFailed || (updatePending && config.enabled)} className="bg-indigo-600 hover:bg-indigo-700 w-24">
             {isSaving
               ? <><Loader2 className="w-4 h-4 mr-1.5 animate-spin" /> 저장 중</>
               : <><Save className="w-4 h-4 mr-1.5" /> 저장</>

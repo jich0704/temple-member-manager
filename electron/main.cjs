@@ -1,65 +1,49 @@
-const { app, BrowserWindow, ipcMain, shell, screen, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, screen, dialog, net } = require('electron');
 const fs = require('node:fs');
 const path = require('path');
 const Store = require('electron-store').default;
 const { autoUpdater } = require('electron-updater');
 const { DropboxUpdateProvider, dropboxDownloadUrl, compareSemver } = require('./services/dropboxUpdateProvider.cjs');
 
-const setupMemberService = require('./services/memberService.cjs');
-const setupSmsService = require('./services/smsService.cjs');
-const setupAutoSmsService = require('./services/autoSmsService.cjs');
-const setupMdbService = require('./services/mdbService.cjs');
-const createMemberRepository = require('./services/memberRepository.cjs');
+const { initializeStorage, mountTemple } = require('./services/templeServices.cjs');
+const { registerTempleSessions, verifyAccount } = require('./services/templeSession.cjs');
+const { readLegacyWindowState } = require('./services/templeStorage.cjs');
 
-let store;
-let settingsStore;
-let memberRepository;
-
+let windowStore;
+let mainWindow;
+let closeTemple = () => {};
 const defaultWindowState = {
   width: 1400,
   height: 900,
   isMaximized: true,
 };
 
-const initStore = () => {
-  store = new Store({
-    name: 'members',
-    cwd: app.getPath('userData'),
-    fileExtension: 'json',
+async function chooseLegacyOwner({ name }, emptyProfile) {
+  const result = await dialog.showMessageBox(mainWindow, {
+    type: 'question',
+    title: '기존 자료의 소유 사찰 확인',
+    message: '이 PC에 저장된 이전 자료가 ‘' + name + '’의 자료인가요?',
+    detail: (emptyProfile ? '현재 사찰에 등록한 회원이 없어 이전 선택을 변경할 수 있습니다.\n\n' : '') +
+      '회원 명단, MDB 연결, 문자 설정과 이력을 한 사찰에만 복사할 수 있습니다. 원본은 그대로 보관합니다. 복사 후 자동 문자는 꺼집니다. 명단과 발신번호를 확인한 뒤 다시 켜 주세요.\n\n소유 사찰이 불확실하면 취소 후 확인해 주세요.',
+    buttons: ['이 사찰에 복사', emptyProfile ? '현재 저장소 계속 사용' : '다른 사찰 자료입니다', '취소'],
+    defaultId: 2, cancelId: 2,
   });
-
-  settingsStore = new Store({
-    name: 'settings',
-    cwd: app.getPath('userData'),
-    fileExtension: 'json',
-    defaults: {
-      warningDays: 30,
-      criticalDays: 14,
-      warningColor: 'from-blue-500 to-blue-600',
-      criticalColor: 'from-red-500 to-red-600',
-      safeColor: 'from-green-500 to-emerald-500',
-      memberListFontSize: 14,
-      menuFontSize: 14,
-    }
+  if (result.response === 1) return 'empty';
+  if (result.response !== 0) return null;
+  const confirm = await dialog.showMessageBox(mainWindow, {
+    type: 'warning', title: '복사 확인', message: '‘' + name + '’에 기존 자료를 연결할까요?',
+    detail: (emptyProfile ? '현재 빈 명단과 설정, 문자 이력은 before-import 폴더에 별도 보관합니다. 복사 후에는 이전 버전의 자료가 표시됩니다.\n\n' : '') +
+      '이 사찰의 다른 계정도 이 PC에서 같은 자료를 사용합니다. 이 작업은 처음 한 번만 가능합니다.',
+    buttons: ['복사하기', '취소'], defaultId: 1, cancelId: 1,
   });
-
-  console.log('Store path:', store.path);
-  console.log('Settings path:', settingsStore.path);
-
-  memberRepository = createMemberRepository(app.getPath('userData'));
-  const migration = memberRepository.migrateFromStore(store);
-  if (migration.migrated) {
-    console.log(`Migrated ${migration.count} legacy members to SQLite:`, memberRepository.dbPath);
-  } else {
-    console.log('SQLite member DB:', memberRepository.dbPath);
-  }
-};
+  return confirm.response === 0 ? 'copy' : null;
+}
 
 console.log('dirname:', __dirname);
 console.log('preload path:', path.join(__dirname, 'preload.cjs'));
 
 function getSavedWindowState() {
-  const savedState = settingsStore?.get('windowState');
+  const savedState = windowStore?.get('windowState') ?? readLegacyWindowState(app.getPath('userData'));
   if (!savedState || typeof savedState !== 'object') {
     return defaultWindowState;
   }
@@ -109,10 +93,10 @@ function getSavedWindowState() {
 }
 
 function saveWindowState(win) {
-  if (!settingsStore || win.isDestroyed()) return;
+  if (!windowStore || win.isDestroyed()) return;
 
   const bounds = win.isMaximized() ? win.getNormalBounds() : win.getBounds();
-  settingsStore.set('windowState', {
+  windowStore.set('windowState', {
     ...bounds,
     isMaximized: win.isMaximized(),
   });
@@ -269,7 +253,7 @@ function getAppIconPath() {
   return candidates.find((candidate) => fs.existsSync(candidate));
 }
 
-let solapiSession = null;
+
 
 function createWindow() {
   const windowState = getSavedWindowState();
@@ -289,16 +273,18 @@ function createWindow() {
     minHeight: 800,
   });
 
+  mainWindow = win;
   if (windowState.isMaximized) {
     win.maximize();
   }
 
   win.on('close', () => saveWindowState(win));
-  win.on('closed', () => { solapiSession = null; });
-  win.webContents.on('did-start-navigation', ({ isMainFrame, isInPlace }) => {
-    if (isMainFrame && !isInPlace) solapiSession = null;
+  const sender = win.webContents;
+  win.on('closed', () => closeTemple(sender));
+  sender.on('did-start-navigation', ({ isMainFrame, isInPlace }) => {
+    if (isMainFrame && !isInPlace) closeTemple(sender);
   });
-  win.webContents.on('render-process-gone', () => { solapiSession = null; });
+  sender.on('render-process-gone', () => closeTemple(sender));
 
   if (app.isPackaged) {
     const indexPath = path.join(process.resourcesPath, 'app', 'dist', 'index.html');
@@ -308,18 +294,28 @@ function createWindow() {
   }
 }
 
-app.whenReady().then(() => {
-  initStore();
-  
-  // 각종 서비스 초기화 및 IPC 핸들러 등록
-  setupMemberService(ipcMain, memberRepository);
-  ipcMain.handle('set-solapi-session', (_event, credentials) => {
-    solapiSession = credentials;
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
   });
-  const getSolapiSession = () => solapiSession;
-  const { saveSmsHistory, getSendOutcome, getFailedTargetsFromError } = setupSmsService(ipcMain, getSolapiSession, app);
-  setupAutoSmsService(ipcMain, store, getSolapiSession, app, saveSmsHistory, memberRepository, getSendOutcome, getFailedTargetsFromError);
-  setupMdbService(ipcMain, memberRepository, settingsStore, app);
+  app.whenReady().then(startApp);
+}
+
+async function startApp() {
+  const root = app.getPath('userData');
+  windowStore = new Store({ name: 'window', cwd: root });
+  const env = app.isPackaged ? {} : (await import('vite')).loadEnv('development', app.getAppPath());
+  const projectId = app.isPackaged ? require('../dist/temple-project.json') : env.VITE_FIREBASE_PROJECT_ID;
+  const allowLocal = !app.isPackaged && env.VITE_ENABLE_LOCAL_AUTH_BYPASS === 'true';
+  closeTemple = registerTempleSessions({
+    ipcMain, root, initialize: initializeStorage, mount: mountTemple, choose: chooseLegacyOwner,
+    verify: account => verifyAccount(account, { projectId, allowLocal, fetch: net.fetch.bind(net) }),
+    trusted: event => event.sender === mainWindow?.webContents && event.senderFrame === event.sender.mainFrame,
+  });
   const updatesConfigured = setupAutoUpdater();
 
   ipcMain.handle('get-app-version', () => {
@@ -388,27 +384,13 @@ app.whenReady().then(() => {
     return true;
   });
 
-  ipcMain.handle('load-settings', () => {
-    if (!settingsStore) initStore();
-    return settingsStore.store;
-  });
-
-  ipcMain.handle('save-settings', (_, newSettings) => {
-    if (!settingsStore) initStore();
-    settingsStore.set(newSettings);
-    return true;
-  });
-
   createWindow();
 
-  app.on('before-quit', () => {
-    if (memberRepository) memberRepository.close();
-  });
+  app.on('before-quit', () => closeTemple());
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow();
     }
   });
-});
-
+}

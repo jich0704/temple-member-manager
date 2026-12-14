@@ -12,6 +12,7 @@ import { Button } from './ui/button';
 import { Badge } from './ui/badge';
 import { Checkbox } from './ui/checkbox';
 import { ConfirmModal } from './ui/confirmModal';
+import { LabelButton } from './ui/labelButton';
 import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
@@ -26,6 +27,16 @@ import {
   SelectValue,
 } from './ui/select';
 import type { Member, Settings } from '../types/member';
+import { labelLamp, type LabelItem } from '../types/label';
+
+// 표시 열이나 글자 크기가 달라져도 행별 작업은 오른쪽에 같은 너비로 고정한다.
+const actionWidths = [140, 64, 64];
+const actionsWidth = actionWidths.reduce((sum, width) => sum + width, 0);
+const actionsStyle = { gridTemplateColumns: actionWidths.map(width => `${width}px`).join(' ') };
+
+function displayValue(member: Member, header: string) {
+  return (header === '인등번호' ? labelLamp(member) : member[header]) || '-';
+}
 
 interface Props {
   members: Member[];
@@ -41,8 +52,10 @@ interface Props {
   onItemsPerPageChange: (val: number) => void;
   onSortChange: (key: string, direction: 'asc' | 'desc' | null) => void;
   onSearchChange: (query: string) => void;
-  onDeleteMembers: (ids: string[]) => void;
+  onDeleteMembers: (members: Member[]) => void;
   onSendSelected?: (members: Member[]) => void;
+  labelItems: Map<number, LabelItem>;
+  onOpenLabel: (item: LabelItem) => void;
   settings: Settings;
 }
 
@@ -50,7 +63,7 @@ const MemberTable = ({
   members, totalCount, totalPages, currentPage, itemsPerPage, isLoading = false, sortConfig,
   searchQuery = '', filterResetKey = '',
   onPageChange, onItemsPerPageChange, onSortChange, onSearchChange,
-  onDeleteMembers, onSendSelected, settings 
+  onDeleteMembers, onSendSelected, labelItems, onOpenLabel, settings
 }: Props) => {
   // 페이지를 넘어 선택한 회원도 발송/삭제 대상에 포함하도록 회원 객체를 함께 유지한다.
   const [selectedMembers, setSelectedMembers] = useState<Map<string, Member>>(new Map());
@@ -64,9 +77,10 @@ const MemberTable = ({
     setLocalSearch(searchQuery);
   }, [searchQuery]);
 
-  // 위치/필터/검색 변경 시 이전 선택 목록 초기화
+  // 페이지 이동은 선택을 유지하고, 명단 교체나 필터 변경 시 삭제 확인도 취소한다.
   useEffect(() => {
     setSelectedMembers(new Map());
+    setModalState(null);
   }, [filterResetKey]);
 
   // 페이지/데이터 바뀔 때 스크롤 최상단으로
@@ -98,17 +112,23 @@ const MemberTable = ({
     // Since 'members' is just the paginated list (e.g. 50 items), we can safely iterate
     members.forEach((m) => {
       Object.keys(m).forEach((k) => {
-        if (!['index', 'status', 'name', 'phone'].includes(k)) {
+        if (!['index', 'status', 'name', 'phone', 'mdbHasLampNumber', 'excelLampDisplay'].includes(k)) {
           allKeys.add(k);
         }
       });
     });
-    return Array.from(allKeys);
+    // 엑셀의 열 순서가 달라도 두 값을 함께 대조할 수 있게 한다.
+    const headers = Array.from(allKeys);
+    if (allKeys.has('동참자') && allKeys.has('인등번호')) {
+      headers.splice(headers.indexOf('인등번호'), 1);
+      headers.splice(headers.indexOf('동참자'), 0, '인등번호');
+    }
+    return headers;
   }, [members]);
 
   const [activeColumns, setActiveColumns] = useState<string[]>([
-    '위치명', '등록일', '신도번호', '대주', 
-    '영가여부', '동참자', '생일', '휴대폰', 'DM', '가족순서', '최종납부월', '최근발송일'
+    '위치명', '인등위치', '등록일', '신도번호', '대주',
+    '영가여부', '인등번호', '동참자', '생일', '휴대폰', 'DM', '가족순서', '최종납부월', '최근발송일'
   ]);
 
   // 필터링 (activeFilter는 대시보드에서 이미 처리되어 내려오지만 추가적인 검색 등이 있다면 여기서 처리 가능)
@@ -121,41 +141,41 @@ const MemberTable = ({
     }
   };
 
-  const paginatedMembers = members || [];
+  const paginatedMembers = members;
   const visibleHeaders = useMemo(
     () => dynamicHeaders.filter((header) => activeColumns.includes(header)),
     [dynamicHeaders, activeColumns]
   );
   const memberListFontSize = settings.memberListFontSize ?? 14;
 
-  const getTextUnits = (value: unknown) => {
-    const text = String(value || '-');
-    return Array.from(text).reduce((total, char) => {
-      if (char === ' ') return total + 0.35;
-      return total + (char.charCodeAt(0) > 127 ? 1 : 0.58);
-    }, 0);
-  };
-
-  const getColumnWidth = (header: string) => {
-    const maxUnits = Math.max(
-      getTextUnits(header),
-      ...paginatedMembers.map((member) => getTextUnits(member[header]))
-    );
-    const contentWidth = Math.ceil(maxUnits * memberListFontSize + 32);
-    const minWidth = ['휴대폰', '전화번호', 'phone'].includes(header) ? 138 : 72;
-    const maxWidth = ['위치명', '동참자'].includes(header) ? 280 : 220;
-    return Math.max(minWidth, Math.min(contentWidth, maxWidth));
-  };
-
   const tableGridStyle = useMemo(() => {
+    const getTextUnits = (value: unknown) => {
+      const text = String(value || '-');
+      return Array.from(text).reduce((total, char) => {
+        if (char === ' ') return total + 0.35;
+        return total + (char.charCodeAt(0) > 127 ? 1 : 0.58);
+      }, 0);
+    };
+
+    const getColumnWidth = (header: string) => {
+      const maxUnits = Math.max(
+        getTextUnits(header),
+        ...paginatedMembers.map((member) => getTextUnits(displayValue(member, header)))
+      );
+      const contentWidth = Math.ceil(maxUnits * memberListFontSize + 32);
+      const minWidth = ['휴대폰', '전화번호', 'phone'].includes(header) ? 138 : 72;
+      const maxWidth = ['위치명', '동참자'].includes(header) ? 280 : 220;
+      return Math.max(minWidth, Math.min(contentWidth, maxWidth));
+    };
     const dataColumnWidths = visibleHeaders.map(getColumnWidth);
     const dynamicCols = dataColumnWidths
       .map((width) => `minmax(${width}px, ${width}fr)`)
       .join(' ');
+    const statusWidth = dynamicCols ? '128px' : 'minmax(128px, 1fr)';
     return {
-      gridTemplateColumns: `48px ${dynamicCols} 128px 64px 64px`,
+      gridTemplateColumns: `48px ${dynamicCols} ${statusWidth} ${actionsWidth}px`,
       minWidth: Math.max(
-        48 + dataColumnWidths.reduce((total, width) => total + width, 0) + 128 + 64 + 64 + 48,
+        48 + dataColumnWidths.reduce((total, width) => total + width, 0) + 128 + actionsWidth + 48,
         720
       ),
     };
@@ -192,7 +212,7 @@ const MemberTable = ({
       title: '회원 단체 삭제',
       message: `선택한 ${selectedMembers.size}명의 회원을 삭제하시겠습니까?`,
       onConfirm: () => {
-        onDeleteMembers(Array.from(selectedMembers.keys()));
+        onDeleteMembers(Array.from(selectedMembers.values()));
         setSelectedMembers(new Map());
         setModalState(null);
       }
@@ -210,10 +230,10 @@ const MemberTable = ({
   return (
     <div className="flex h-full flex-col font-sans w-full min-w-0" style={memberListStyle}>
       {/* --- 테이블 상단 툴바 --- */}
-      <div className="flex items-center justify-between px-6 py-4 border-b bg-white">
-        <div className="flex items-center gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 lg:px-6 lg:py-4 border-b bg-white">
+        <div className="flex flex-wrap items-center gap-2 lg:gap-4">
           <div className="flex items-center gap-2">
-            <Checkbox checked={isAllSelected} onCheckedChange={handleSelectAll} />
+            <Checkbox disabled={isLoading} checked={isAllSelected} onCheckedChange={handleSelectAll} />
             <span className="text-sm font-medium text-gray-500">전체 선택</span>
           </div>
           {selectedMembers.size > 0 && (
@@ -221,6 +241,7 @@ const MemberTable = ({
               <Button 
                 variant="secondary" 
                 size="sm" 
+                disabled={isLoading}
                 onClick={() => {
                   if (onSendSelected) {
                     onSendSelected(Array.from(selectedMembers.values()));
@@ -230,13 +251,13 @@ const MemberTable = ({
               >
                 선택 회원 문자 발송
               </Button>
-              <Button variant="destructive" size="sm" onClick={handleDeleteSelected} className="gap-2">
+              <Button variant="destructive" size="sm" disabled={isLoading} onClick={handleDeleteSelected} className="gap-2">
                 <Trash2 className="h-4 w-4" /> 선택 삭제
               </Button>
             </div>
           )}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="ml-auto flex flex-wrap items-center gap-2">
           <input 
             type="text" 
             placeholder="이름 또는 전화번호 검색..." 
@@ -333,8 +354,11 @@ const MemberTable = ({
               );
             })}
             <div className="flex items-center justify-center text-center text-gray-700">상태</div>
-            <div className="flex items-center justify-center text-center text-gray-700">SMS</div>
-            <div className="flex items-center justify-center text-center text-gray-700">삭제</div>
+            <div className="sticky right-0 z-[1] grid bg-gray-50 text-center text-gray-700" style={actionsStyle}>
+              <div className="flex items-center justify-center">전자라벨</div>
+              <div className="flex items-center justify-center">SMS</div>
+              <div className="flex items-center justify-center">삭제</div>
+            </div>
           </div>
 
           {(!members || members.length === 0) ? (
@@ -345,10 +369,13 @@ const MemberTable = ({
           <div className="bg-white">
             {paginatedMembers.map((m) => {
               const isSelected = selectedMembers.has(String(m.index));
+              // 구버전은 빈 인등번호를 접수 ID로 대신했다. 일치만으로는 원본 여부를 확정할 수 없다.
+              const uncertainLampNumber = !!String(m['인등번호 확인 필요'] ?? '').trim() ||
+                (m.source === 'mdb' && m.mdbHasLampNumber !== true && !!String(m['인등번호'] ?? '').trim());
               return (
                 <div
                   key={String(m.index)}
-                  className={`group grid min-h-14 cursor-pointer items-stretch border-b border-gray-100 px-6 transition-all duration-200 hover:bg-blue-50 ${isSelected ? 'bg-blue-50' : 'bg-white'}`}
+                  className={`group grid min-h-14 cursor-pointer items-stretch border-b border-gray-100 px-6 transition-colors duration-200 hover:bg-blue-50 ${isSelected ? 'bg-blue-50' : 'bg-white'}`}
                   style={tableGridStyle}
                 >
                   <div className="flex items-center">
@@ -362,7 +389,12 @@ const MemberTable = ({
                       className="flex min-w-0 items-center justify-center px-2 py-3 text-center text-[length:var(--member-list-font-size)] leading-snug text-gray-700"
                     >
                       <span className="whitespace-normal break-words">
-                        {m[header] || '-'}
+                        {displayValue(m, header)}
+                        {header === '인등번호' && uncertainLampNumber && (
+                          <span className="block text-xs text-amber-700" title="원본 자료에서 실제 인등번호를 확인해 주세요.">
+                            번호 확인
+                          </span>
+                        )}
                       </span>
                     </div>
                   ))}
@@ -371,26 +403,26 @@ const MemberTable = ({
                   <div className="flex items-center justify-center">
                     <StatusDisplay 
                         status={String(m.status)} 
-                        lastPaymentMonth={m['최종납부월'] ? String(m['최종납부월']) : undefined} 
+                        lastPaymentMonth={String(m['최종납부월'] ?? '').trim() || String(m['납부만료월'] ?? '').trim()}
                         settings={settings}
                     />
                   </div>
 
-                  {/* 삭제 버튼 등 */}
-                  <div className="flex items-center justify-center">
-                     <Button 
-                       size="icon" 
-                       variant="ghost" 
-                       className="h-8 w-8 text-blue-500 hover:bg-blue-50"
-                       onClick={(e) => {
-                         e.stopPropagation();
-                         if (onSendSelected) onSendSelected([m]);
-                       }}
-                     >
-                        💬
-                     </Button>
-                  </div>
-                  <div className="flex items-center justify-center">
+                  <div className={`sticky right-0 z-[1] grid place-items-center group-hover:bg-blue-50 ${isSelected ? 'bg-blue-50' : 'bg-white'}`} style={actionsStyle}>
+                    <div className="flex items-center justify-center place-self-stretch bg-blue-50/40">
+                      <LabelButton item={m.index == null ? undefined : labelItems.get(m.index)} onOpen={onOpenLabel} />
+                    </div>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="h-8 w-8 text-blue-500 hover:bg-blue-50"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (onSendSelected) onSendSelected([m]);
+                      }}
+                    >
+                      💬
+                    </Button>
                     <Button
                       variant="ghost"
                       size="icon"
@@ -402,7 +434,7 @@ const MemberTable = ({
                           title: '회원 삭제',
                           message: '이 회원을 삭제하시겠습니까?',
                           onConfirm: () => {
-                            onDeleteMembers([String(m.index)]);
+                            onDeleteMembers([m]);
                             setModalState(null);
                           }
                         });
@@ -421,11 +453,11 @@ const MemberTable = ({
 
       {/* --- 페이지네이션 --- */}
       {totalPages > 0 && (
-        <div className="px-6 py-4 border-t bg-gray-50/50 flex items-center justify-between">
+        <div className="px-3 py-2 lg:px-6 lg:py-4 border-t bg-gray-50/50 flex flex-wrap items-center justify-between gap-2">
           <div className="text-sm text-gray-500">
             총 <span className="font-semibold text-gray-700">{totalCount}</span>명 중 {(currentPage - 1) * itemsPerPage + 1}-{Math.min(currentPage * itemsPerPage, totalCount)} 표시
           </div>
-          <div className="flex items-center gap-4">
+          <div className="ml-auto flex items-center gap-2 lg:gap-4">
             <Button variant="outline" size="sm" onClick={() => handlePageChange(currentPage - 1)} disabled={currentPage === 1}>
               <ChevronLeft className="w-4 h-4" />
             </Button>
@@ -475,11 +507,11 @@ const StatusDisplay = ({ status, lastPaymentMonth, settings }: { status: string;
     return <StatusBadge text={status} colorClass={status === '비활동' || status === '종료' ? settings.expiredColor : settings.safeColor} />;
   }
 
-  const [yearStr, monthStr] = lastPaymentMonth.trim().split(/[-./]/);
-  const year = parseInt(yearStr || '', 10);
-  const month = parseInt(monthStr || '', 10);
-  if (!Number.isFinite(year) || !Number.isFinite(month) || month < 1 || month > 12) {
-    return <StatusBadge text={status} colorClass={settings.expiredColor} />;
+  const match = /^(\d{4})-(\d{2})$/.exec(lastPaymentMonth);
+  const year = Number(match?.[1]);
+  const month = Number(match?.[2]);
+  if (!match || year < 1000 || month < 1 || month > 12) {
+    return <StatusBadge text="날짜 확인" colorClass={settings.expiredColor} />;
   }
 
   const targetDate = new Date(year, month, 0); // 월말 00:00:00

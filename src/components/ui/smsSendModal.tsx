@@ -2,14 +2,15 @@ import { useState, useRef, useEffect } from 'react';
 import { Send, Users, Smartphone, FileText, Loader2, Image as ImageIcon, X as XIcon } from 'lucide-react';
 import { Button } from './button';
 import { Badge } from './badge';
-import type { Member, SendSMSPayload } from '../../types/member';
+import type { Member } from '../../types/member';
+import { optOutValues } from '../../../electron/services/smsDefaults.json';
 import { getAvailableMacroKeys } from '../../utils/macroUtils';
 
 interface SmsSendModalProps {
   isOpen: boolean;
   onClose: () => void;
   targets: Member[];
-  onSend: (message: string, imageBase64?: string) => Promise<void>;
+  onSend: (recipients: Member[], message: string, imageBase64?: string) => Promise<void>;
   isSending: boolean;
   onAlert?: (msg: string) => void;
 }
@@ -30,16 +31,21 @@ export const SmsSendModal = ({ isOpen, onClose, targets, onSend, isSending, onAl
   const [imageFile, setImageFile] = useState<File | null>(null);
   const [imagePreview, setImagePreview] = useState<string | null>(null);
   const [isPreviewMode, setIsPreviewMode] = useState(false);
+  const [preparing, setPreparing] = useState(false);
+  const prepareToken = useRef({ version: 0 });
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   // 모달 열릴 때 초기화
   useEffect(() => {
     if (isOpen) {
+      setPreparing(false);
       setMessage('');
       setImageFile(null);
       setImagePreview(null);
       setIsPreviewMode(false);
     }
+    const token = prepareToken.current;
+    return () => { token.version++; };
   }, [isOpen]);
 
   if (!isOpen) return null;
@@ -86,8 +92,12 @@ export const SmsSendModal = ({ isOpen, onClose, targets, onSend, isSending, onAl
   };
 
   const handleSendClick = async () => {
+    if (preparing || isSending) return;
+    const request = ++prepareToken.current.version;
     let base64Data: string | undefined = undefined;
     if (imageFile) {
+      setPreparing(true);
+      const imageUrl = URL.createObjectURL(imageFile);
       try {
         base64Data = await new Promise((resolve, reject) => {
           const img = new Image();
@@ -123,30 +133,32 @@ export const SmsSendModal = ({ isOpen, onClose, targets, onSend, isSending, onAl
             resolve(base64);
           };
           img.onerror = () => reject(new Error('Image load failed'));
-          img.src = URL.createObjectURL(imageFile);
+          img.src = imageUrl;
         });
-      } catch (error) {
+      } catch {
+        if (request !== prepareToken.current.version) return;
         if (onAlert) onAlert('이미지 파일 변환에 실패했습니다. 유효한 이미지인지 확인해주세요.');
         else alert('이미지 파일 변환에 실패했습니다.');
         return;
+      } finally {
+        URL.revokeObjectURL(imageUrl);
+        if (request === prepareToken.current.version) setPreparing(false);
       }
     }
-    onSend(message, base64Data);
+    if (request === prepareToken.current.version) await onSend(recipients, message, base64Data);
   };
 
   // 미리보기용 메시지 생성 (첫 번째 타겟 기준)
+  const recipients = targets.filter(t => !optOutValues.includes(String(t.DM ?? '').replace(/\s/g, '').toLowerCase()));
   const getPreviewText = () => {
-    if (!targets || targets.length === 0) return message;
-    let text = message;
-    const sample = targets[0];
-    Object.keys(sample).forEach((key) => {
-      text = text.split(`{${key}}`).join(String(sample[key as keyof Member] ?? ''));
-    });
-    return text;
+    if (!recipients.length) return message;
+    const sample = recipients[0];
+    return message.replace(/\{([^{}]+)\}/g, (match, key) =>
+      Object.hasOwn(sample, key) ? String(sample[key] ?? '') : match);
   };
 
   // 실제 엑셀 데이터(targets)에서 사용 가능한 항목 추출
-  const availableMacros = getAvailableMacroKeys(targets).map(k => `{${k}}`);
+  const availableMacros = getAvailableMacroKeys(recipients).map(k => `{${k}}`);
 
   return (
     <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-[400] flex items-center justify-center p-4 animate-in fade-in duration-200">
@@ -160,12 +172,14 @@ export const SmsSendModal = ({ isOpen, onClose, targets, onSend, isSending, onAl
             </div>
             <div>
               <h2 className="text-lg font-bold text-gray-800">문자 발송</h2>
-              <p className="text-sm text-gray-500">작성한 내용을 발송합니다.</p>
+              <p className="text-sm text-gray-500">
+                {recipients.length === targets.length ? '작성한 내용을 발송합니다.' : `수신 미동의 ${targets.length - recipients.length}명을 제외합니다.`}
+              </p>
             </div>
           </div>
           <div className="bg-white border rounded-full px-4 py-1.5 flex items-center gap-2 shadow-sm">
             <Users className="w-4 h-4 text-blue-600" />
-            <span className="text-sm font-semibold text-gray-700">총 {targets.length}명</span>
+            <span className="text-sm font-semibold text-gray-700">총 {recipients.length}명</span>
           </div>
         </div>
 
@@ -288,7 +302,7 @@ export const SmsSendModal = ({ isOpen, onClose, targets, onSend, isSending, onAl
             <h3 className="text-sm font-bold text-slate-700 mb-2">실제 발송 화면 미리보기 (예시)</h3>
             <div className="w-[300px] h-[500px] bg-white rounded-[2rem] shadow-xl border-8 border-slate-800 overflow-hidden flex flex-col relative">
               <div className="h-14 bg-slate-100 flex items-center justify-center border-b border-slate-200">
-                <span className="font-medium text-slate-700">{targets[0]?.['대주'] || targets[0]?.['이름'] || '수신자'}님</span>
+                <span className="font-medium text-slate-700">{recipients[0]?.['대주'] || recipients[0]?.['이름'] || '수신자'}님</span>
               </div>
               <div className="flex-1 overflow-y-auto p-4 bg-slate-50 custom-scrollbar flex flex-col gap-3">
                 <div className="text-xs text-center text-slate-400 mb-2">오늘</div>
@@ -316,7 +330,7 @@ export const SmsSendModal = ({ isOpen, onClose, targets, onSend, isSending, onAl
               </Button>
               <Button 
                 onClick={handlePreviewClick} 
-                disabled={!message.trim() || targets.length === 0} 
+                disabled={!message.trim() || recipients.length === 0}
                 className="bg-slate-800 hover:bg-slate-900 w-36 gap-2"
               >
                 발송 전 미리보기
@@ -324,12 +338,12 @@ export const SmsSendModal = ({ isOpen, onClose, targets, onSend, isSending, onAl
             </>
           ) : (
             <>
-              <Button variant="outline" onClick={() => setIsPreviewMode(false)} disabled={isSending}>
+              <Button variant="outline" onClick={() => setIsPreviewMode(false)} disabled={isSending || preparing}>
                 이전으로
               </Button>
               <Button 
                 onClick={handleSendClick} 
-                disabled={isSending} 
+                disabled={isSending || preparing}
                 className="bg-blue-600 hover:bg-blue-700 w-36 gap-2"
               >
                 {isSending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Member, Settings, SmsHistoryItem } from '../types/member';
+import type { Member, Settings } from '../types/member';
 
 const ALL_LOCATION = '전체';
 const RECENT_SMS_DATE = '최근발송일';
 
 type RefreshOptions = {
   clear?: boolean;
+  restored?: boolean;
 };
 
 const DEFAULT_SETTINGS: Settings = {
@@ -28,25 +29,6 @@ const normalizePhone = (value: unknown) => String(value || '').replace(/[^0-9]/g
 const getMemberPhone = (member: Member) =>
   normalizePhone(member.phone || member['휴대폰'] || member['전화번호'] || member['연락처']);
 
-const getLatestSmsDates = (historyData: SmsHistoryItem[]) => {
-  const latestDates = new Map<string, string>();
-  historyData?.forEach((item) => {
-    const deliveryStatus = item.deliveryStatus || (item.success ? 'success' : 'failed');
-    if (deliveryStatus === 'failed') return;
-
-    const failedPhones = new Set(
-      (item.failedTargets || []).map((target) => normalizePhone(target.phone)),
-    );
-    item.targets.forEach((target) => {
-      const phone = normalizePhone(target.phone);
-      if (!phone || failedPhones.has(phone)) return;
-      const cur = latestDates.get(phone);
-      if (!cur || new Date(item.date) > new Date(cur)) latestDates.set(phone, item.date);
-    });
-  });
-  return latestDates;
-};
-
 export const useMembers = (
   activeLocation: string = ALL_LOCATION,
   activeFilter: string = '전체',
@@ -57,6 +39,13 @@ export const useMembers = (
   searchQuery: string = ''
 ) => {
   const [members, setMembers] = useState<Member[]>([]);
+  const [memberRevision, setMemberRevision] = useState(0);
+  const mounted = useRef(false);
+  const [session] = useState(() => window.api?.sessionId());
+  const isCurrent = useCallback(() => mounted.current && !!session && window.api?.sessionId() === session, [session]);
+  const checkSession = useCallback(() => {
+    if (!isCurrent()) throw new Error('로그인 계정이 변경되어 작업을 중단했습니다.');
+  }, [isCurrent]);
   const [totalCount, setTotalCount] = useState(0);
   const [totalPages, setTotalPages] = useState(0);
   // 초기값 true → 마운트 직후 "데이터 없음" 깜빡임 방지
@@ -67,11 +56,10 @@ export const useMembers = (
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
 
   // ref 관리 → 변경 시 reloadMembers 재생성 방지
-  const smsLatestDatesRef = useRef<Map<string, string>>(new Map());
   const settingsRef = useRef<Settings>(DEFAULT_SETTINGS);
   const isInitialized = useRef(false);       // init 완료 여부
   const suppressEffect = useRef(true);       // init 직후 effect 중복 실행 억제
-  const reloadMembersRef = useRef<() => Promise<void>>(async () => {});
+  const reloadMembersRef = useRef<(reportError?: boolean) => Promise<void>>(async () => {});
   // 최신 요청만 화면 상태를 바꾸도록 보장한다. 대용량 목록 조회가 겹쳐도
   // 먼저 시작된 요청의 오래된 응답이 최신 목록을 덮어쓰지 않는다.
   const memberRequestIdRef = useRef(0);
@@ -81,8 +69,8 @@ export const useMembers = (
   useEffect(() => { settingsRef.current = settings; }, [settings]);
 
   // ─── 회원 데이터 로드 ────────────────────────────────────────────────────
-  const reloadMembers = useCallback(async () => {
-    if (!window.api?.getMembersPage) {
+  const reloadMembers = useCallback(async (reportError = false) => {
+    if (!isCurrent() || !window.api?.getMembersPage) {
       setIsLoading(false);
       return;
     }
@@ -96,31 +84,34 @@ export const useMembers = (
         sortKey, sortDir,
         warningDays: s.warningDays, criticalDays: s.criticalDays,
       });
-      if (!pageData || requestId !== memberRequestIdRef.current) return;
-
-      const latestDates = smsLatestDatesRef.current;
-      const mappedMembers = pageData.members.map((m: Member) => {
-        const phone = getMemberPhone(m);
-        return {
-          ...m,
-          [RECENT_SMS_DATE]: phone && latestDates.has(phone)
-            ? formatDate(latestDates.get(phone)!)
-            : '-',
-        };
-      });
-      setMembers(mappedMembers);
+      if (!isCurrent() || !pageData || requestId !== memberRequestIdRef.current) return;
+      const latest = await window.api.getSmsHistory({
+        latest: pageData.members.map(member => ({
+          index: member.index, phone: getMemberPhone(member),
+          source: member.source, mdbReceiveMemberId: member.mdbReceiveMemberId,
+          위치명: member['위치명'], 인등위치: member['인등위치'],
+          인등번호: member['인등번호'], 신도번호: member['신도번호'],
+          name: String(member.name || member['동참자'] || member['대주'] || member['이름'] || '이름없음'),
+        })),
+      }).catch(() => [] as Array<string | null>);
+      if (!isCurrent() || requestId !== memberRequestIdRef.current) return;
+      setMembers(pageData.members.map((member, i) => ({
+        ...member,
+        [RECENT_SMS_DATE]: latest[i] ? formatDate(latest[i]) : '-',
+      })));
       setTotalCount(pageData.totalCount);
       setTotalPages(pageData.totalPages);
     } catch (e) {
       if (requestId === memberRequestIdRef.current) {
         console.error('회원 로딩 실패:', e);
+        if (reportError) throw e;
       }
     } finally {
       if (requestId === memberRequestIdRef.current) {
         setIsLoading(false);
       }
     }
-  }, [page, limit, activeLocation, activeFilter, searchQuery, sortKey, sortDir]);
+  }, [page, limit, activeLocation, activeFilter, searchQuery, sortKey, sortDir, isCurrent]);
 
   // reloadMembers ref 항상 최신 유지
   useEffect(() => { reloadMembersRef.current = reloadMembers; }, [reloadMembers]);
@@ -138,6 +129,7 @@ export const useMembers = (
   // ─── 최초 초기화 (마운트 1회) ────────────────────────────────────────────
   useEffect(() => {
     let isMounted = true;
+    mounted.current = true;
 
     const init = async () => {
       if (!window.api) { setIsLoading(false); return; }
@@ -161,14 +153,6 @@ export const useMembers = (
       });
       if (statsData && isMounted) setLocationStats(statsData);
 
-      // 3) SMS 이력
-      if (window.api.getSmsHistory) {
-        try {
-          const historyData: SmsHistoryItem[] = await window.api.getSmsHistory();
-          smsLatestDatesRef.current = getLatestSmsDates(historyData);
-        } catch { /* ignore */ }
-      }
-
       if (!isMounted) return;
 
       isInitialized.current = true;
@@ -183,13 +167,18 @@ export const useMembers = (
       }, 0);
     };
 
-    init();
-    return () => { isMounted = false; };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    void init().catch(error => {
+      if (isMounted) {
+        console.error('회원 정보 초기화 실패', error);
+        setIsLoading(false);
+      }
+    });
+    return () => { isMounted = false; mounted.current = false; };
+  }, []);
 
   // ─── stats + SMS 리프레시 ────────────────────────────────────────────────
-  const loadStatsAndHistory = useCallback(async () => {
-    if (!window.api) return;
+  const loadStats = useCallback(async () => {
+    if (!isCurrent()) return;
     const requestId = ++statsRequestIdRef.current;
     const s = settingsRef.current;
     const statsData = await window.api.getLocationStats({
@@ -197,46 +186,40 @@ export const useMembers = (
     });
     if (statsData && requestId === statsRequestIdRef.current) setLocationStats(statsData);
 
-    if (window.api.getSmsHistory) {
-      try {
-        const historyData: SmsHistoryItem[] = await window.api.getSmsHistory();
-        if (requestId !== statsRequestIdRef.current) return;
-        smsLatestDatesRef.current = getLatestSmsDates(historyData);
-      } catch { /* ignore */ }
-    }
-  }, []);
+  }, [isCurrent]);
 
   const handleUpdateSettings = useCallback(async (newSettings: Settings) => {
+    checkSession();
     settingsRef.current = newSettings;
     setSettings(newSettings);
     if (window.api?.saveSettings) await window.api.saveSettings(newSettings);
-  }, []);
+  }, [checkSession]);
 
-  const handleUpload = useCallback(async (file: File) => {
-    const { parseExcel } = await import('../service/excelService');
-    const parsed = await parseExcel(file);
+  const handleUpload = useCallback(async (parsed: Member[]) => {
+    checkSession();
     if (parsed.length === 0) throw new Error('회원 데이터가 없는 엑셀 파일입니다.');
-    if (!window.api?.addMembers) throw new Error('데스크톱 앱 환경에서만 엑셀 데이터를 저장할 수 있습니다.');
-    if (window.api.activateExcelSource) {
-      const result = await window.api.activateExcelSource();
-      if (!result.ok) throw new Error(result.error || '기존 MDB 연동을 해제하지 못했습니다.');
-    }
-    // 엑셀을 새 원본으로 선택하면 기존 화면 데이터(MDB 또는 이전 엑셀)를 교체한다.
-    await window.api.addMembers({ data: parsed, mode: 'overwrite' });
-    await loadStatsAndHistory();
-    await reloadMembers();
+    if (!window.api?.activateExcelSource) throw new Error('데스크톱 앱 환경에서만 엑셀 데이터를 저장할 수 있습니다.');
+    const result = await window.api.activateExcelSource(parsed);
+    checkSession();
+    if (!result.ok) throw new Error(result.error || '엑셀 데이터를 저장하지 못했습니다.');
+    setMemberRevision((value) => value + 1);
+    if (result.warning) window.alert(result.warning);
+    await loadStats();
+    await reloadMembersRef.current();
     return parsed.length;
-  }, [reloadMembers, loadStatsAndHistory]);
+  }, [loadStats, checkSession]);
 
-  const handleDeleteMembers = useCallback(async (ids: string[]) => {
+  const handleDeleteMembers = useCallback(async (targets: Member[]) => {
+    checkSession();
     try {
-      await window.api!.deleteMembers(ids);
-      await loadStatsAndHistory();
-      await reloadMembers();
+      await window.api!.deleteMembers(targets);
     } catch (error) {
-      console.error('회원 삭제 실패:', error);
+      window.alert(error instanceof Error ? error.message : '회원 삭제에 실패했습니다.');
     }
-  }, [reloadMembers, loadStatsAndHistory]);
+    setMemberRevision((value) => value + 1);
+    await loadStats();
+    await reloadMembersRef.current();
+  }, [loadStats, checkSession]);
 
   const stats = useMemo(() => {
     if (!locationStats) return { total: 0, expired: 0, twoWeeks: 0, oneMonth: 0 };
@@ -247,7 +230,9 @@ export const useMembers = (
 
   const handleExportExcel = useCallback(async () => {
     if (!window.api?.getMembersPage) throw new Error('데스크톱 앱 환경에서만 백업 파일을 만들 수 있습니다.');
+    checkSession();
     const { exportToExcel } = await import('../service/excelService');
+    checkSession();
     const s = settingsRef.current;
     const allData = await window.api.getMembersPage({
       page: 1, limit: 1000000,
@@ -256,13 +241,17 @@ export const useMembers = (
       search: '', sortKey: '신도번호', sortDir: 'asc',
       warningDays: s.warningDays, criticalDays: s.criticalDays,
     });
+    checkSession();
+    if (allData.members.length !== allData.totalCount) throw new Error('전체 회원 수와 조회 결과가 달라 백업을 중단했습니다.');
     if (!allData.members.length) throw new Error('내보낼 회원 데이터가 없습니다.');
     exportToExcel(allData.members);
     return allData.members.length;
-  }, []);
+  }, [checkSession]);
 
-  const refreshAll = useCallback(async ({ clear = false }: RefreshOptions = {}) => {
-    if (clear) {
+  const refreshAll = useCallback(async ({ clear = false, restored = false }: RefreshOptions = {}) => {
+    if (!isCurrent()) return;
+    setMemberRevision((value) => value + 1);
+    if (clear || restored) {
       // DB 초기화가 성공한 직후에는 재조회 완료를 기다리지 않고 기존 행을 즉시 숨긴다.
       // 동시에 진행 중이던 이전 조회 결과도 무효화한다.
       memberRequestIdRef.current += 1;
@@ -270,17 +259,27 @@ export const useMembers = (
       setMembers([]);
       setTotalCount(0);
       setTotalPages(0);
-      setLocationStats({
+      // 복원 중 임시 빈 상태를 실제 0건으로 클라우드에 기록하지 않는다.
+      setLocationStats(restored ? {} : {
         [ALL_LOCATION]: { total: 0, active: 0, expired: 0, oneMonth: 0, twoWeeks: 0 },
       });
-      setIsLoading(false);
+      setIsLoading(restored);
     }
-    await loadStatsAndHistory();
-    await reloadMembersRef.current();
-  }, [loadStatsAndHistory]);
+    try {
+      await loadStats();
+      await reloadMembersRef.current(restored);
+    } catch (error) {
+      if (restored && isCurrent()) setIsLoading(false);
+      throw error;
+    }
+  }, [loadStats, isCurrent]);
+
+  useEffect(() => window.api?.onMdbSyncStatus?.((status) => {
+    if (status.autoChanged) void refreshAll();
+  }), [refreshAll]);
 
   return {
-    members, totalCount, totalPages, isLoading,
+    members, memberRevision, totalCount, totalPages, isLoading,
     stats, locationStats,
     handleUpload, handleDeleteMembers, handleExportExcel,
     reloadMembers, refreshAll, settings, handleUpdateSettings,

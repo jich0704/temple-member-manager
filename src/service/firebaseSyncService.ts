@@ -63,6 +63,7 @@ const SESSION_STORAGE_KEY = 'temple_auth_session';
 export type TempleAuthState =
   | { status: 'loading' }
   | { status: 'signed-out'; message?: string }
+  | { status: 'verification-error'; message: string }
   | { status: 'configuration-error'; message: string }
   | { status: 'authenticated'; account: TempleAccount };
 
@@ -117,6 +118,11 @@ function configurationErrorMessage(): string {
   return 'Firebase 연결 설정이 없습니다. 운영 배포본은 Firebase 환경변수와 사찰 계정이 반드시 필요합니다.';
 }
 
+function legacyLabel(value: unknown): string {
+  if (typeof value === 'string') return value.trim();
+  return Number.isFinite(value) ? String(value) : '';
+}
+
 async function getApprovedTempleAccount(user: User): Promise<TempleAccount | null> {
   if (!db) return null;
 
@@ -145,8 +151,8 @@ async function getApprovedTempleAccount(user: User): Promise<TempleAccount | nul
   return {
     uid: user.uid,
     templeId,
-    loginId: typeof data.loginId === 'string' ? data.loginId : user.email?.split('@')[0] || user.uid,
-    templeName: typeof temple.templeName === 'string' ? temple.templeName : user.email?.split('@')[0] || '사찰',
+    loginId: legacyLabel(data.loginId) || user.email?.split('@')[0] || user.uid,
+    templeName: legacyLabel(temple.templeName) || legacyLabel(temple.loginId) || templeId,
     isActive: true,
     isLocalMode: false,
   };
@@ -172,21 +178,25 @@ export function observeTempleAuthState(
   }
 
   let disposed = false;
+  let generation = 0;
   let profileUnsubscribe: Unsubscribe | null = null;
   const stopProfileObserver = () => {
     profileUnsubscribe?.();
     profileUnsubscribe = null;
   };
   const unsubscribe = onAuthStateChanged(firebaseAuth, async (user) => {
+    const current = ++generation;
+    const stale = () => disposed || current !== generation || firebaseAuth.currentUser?.uid !== user?.uid;
+    stopProfileObserver();
     if (!user) {
-      stopProfileObserver();
       onChange({ status: 'signed-out' });
       return;
     }
 
+    onChange({ status: 'loading' });
     try {
       const account = await getApprovedTempleAccount(user);
-      if (disposed) return;
+      if (stale()) return;
       if (!account) {
         await signOut(firebaseAuth);
         if (!disposed) {
@@ -196,25 +206,29 @@ export function observeTempleAuthState(
       }
 
       if (account.isMasterAdmin) {
-        stopProfileObserver();
         onChange({ status: 'authenticated', account });
         return;
       }
 
-      stopProfileObserver();
       profileUnsubscribe = onSnapshot(doc(firestoreDb, 'temples', account.uid), async (snapshot) => {
-        if (disposed || (snapshot.exists() && snapshot.data().isActive === true)) return;
+        if (stale()) return;
+        const profile = snapshot.data();
+        if (profile?.isActive === true && !profile.templeDeletedAt &&
+            (profile.templeId ?? account.uid) === account.templeId) return;
+        onChange({ status: 'loading' });
         await signOut(firebaseAuth);
         if (!disposed) {
-          onChange({ status: 'signed-out', message: '비활성화되었거나 삭제된 사찰 계정입니다.' });
+          onChange({ status: 'signed-out', message: '계정의 사찰 소속 또는 사용 권한이 변경되었습니다.' });
         }
       }, () => {
         // 네트워크 일시 장애는 이미 열린 로컬 화면을 즉시 로그아웃시키지 않는다.
       });
       onChange({ status: 'authenticated', account });
     } catch {
-      if (!disposed) {
-        onChange({ status: 'signed-out', message: '사찰 계정 정보를 확인하지 못했습니다. 네트워크 연결을 확인해 주세요.' });
+      if (!stale()) {
+        // UID가 남아 있으면 같은 계정으로 다시 로그인해도 인증 상태 변경 이벤트가 오지 않는다.
+        // 인증 세션은 유지하되, 승인 문서 확인이 끝날 때까지 저장소를 열지 않는다.
+        onChange({ status: 'verification-error', message: '사찰 계정 정보를 확인하지 못했습니다. 네트워크 연결을 확인하고 다시 시도해 주세요.' });
       }
     }
   });
@@ -263,6 +277,7 @@ export async function loginTempleAccount(
     const nowIso = new Date().toISOString();
 
     const account = await getApprovedTempleAccount(cred.user);
+    if (auth.currentUser?.uid !== cred.user.uid) return { ok: false, error: '로그인 세션이 변경되었습니다.' };
     if (!account) {
       await signOut(auth);
       return { ok: false, error: '승인되지 않았거나 비활성화된 사찰 계정입니다. 관리자에게 문의해 주세요.' };
@@ -278,8 +293,8 @@ export async function loginTempleAccount(
       }, { merge: true });
     }
     return { ok: true, account };
-  } catch (error: any) {
-    const code = error?.code || '';
+  } catch (error) {
+    const code = error && typeof error === 'object' && 'code' in error ? error.code : '';
     let message = '로그인에 실패했습니다. 아이디와 비밀번호를 확인해 주세요.';
     if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
       message = '아이디 또는 비밀번호가 일치하지 않습니다.';
@@ -305,7 +320,13 @@ export interface ManagedTemple {
   id: string;
   name: string;
   solapiBalance: number | null;
-  accounts: { uid: string; loginId: string; isActive: boolean }[];
+  accounts: {
+    uid: string;
+    loginId: string;
+    isActive: boolean;
+    creationPending?: boolean;
+    deletionPending?: boolean;
+  }[];
 }
 
 async function callAdmin<Input, Output = void>(name: string, data: Input): Promise<Output> {
@@ -315,8 +336,8 @@ async function callAdmin<Input, Output = void>(name: string, data: Input): Promi
 }
 
 export const listTemples = () => callAdmin<undefined, { temples: ManagedTemple[] }>('listTemples', undefined);
-export const createTemple = (templeName: string) => callAdmin('createTemple', { templeName });
-export const createTempleAccount = (input: { templeId: string; loginId: string; password: string }) =>
+export const createTemple = (templeName: string, requestId: string) => callAdmin('createTemple', { templeName, requestId });
+export const createTempleAccount = (input: { templeId: string; loginId: string; password: string; requestId: string }) =>
   callAdmin('createTempleAccount', input);
 export const deleteTempleAccount = (uid: string) => callAdmin('deleteTempleAccount', { uid });
 export const deleteTemple = (templeId: string) => callAdmin('deleteTemple', { templeId });
@@ -398,15 +419,15 @@ export async function syncTempleSummary(uid: string, patch: TempleSummaryPatch):
  */
 export async function loadCloudSettings(uid: string): Promise<{
   settings?: Partial<Settings>;
-  autoSmsConfig?: any;
-  mdbConfig?: any;
+  autoSmsConfig?: unknown;
+  mdbConfig?: unknown;
 } | null> {
   if (!isFirebaseConfigured || !db || !uid || uid.startsWith('local-')) return null;
   try {
     const settingsRef = doc(db, 'temples', uid, 'config', 'settings');
     const snap = await getDoc(settingsRef);
     if (!snap.exists()) return null;
-    return snap.data() as any;
+    return snap.data();
   } catch (error) {
     console.warn('[Firebase] 클라우드 설정 로드 실패:', error);
     return null;
@@ -417,8 +438,8 @@ export async function saveCloudSettings(
   uid: string,
   payload: {
     settings?: Partial<Settings>;
-    autoSmsConfig?: any;
-    mdbConfig?: any;
+    autoSmsConfig?: unknown;
+    mdbConfig?: unknown;
   }
 ): Promise<void> {
   if (!isFirebaseConfigured || !db || !uid || uid.startsWith('local-')) return;
@@ -461,7 +482,7 @@ export async function logTempleError(
   uid: string | undefined,
   category: ErrorLogCategory,
   message: string,
-  detail?: Record<string, any> | string
+  detail?: Record<string, unknown> | string
 ): Promise<void> {
   if (!isFirebaseConfigured || !db || !uid || uid.startsWith('local-')) return;
   try {

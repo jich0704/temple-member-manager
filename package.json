@@ -5,6 +5,7 @@
   "version": "1.0.4",
   "type": "module",
   "scripts": {
+    "test": "node --test tests/*.test.cjs",
     "dev": "concurrently \"npm run dev:vite\" \"npm run dev:electron\"",
     "dev:vite": "vite",
     "dev:electron": "npm run build:mdb-reader && wait-on http://localhost:5173 && electron .",

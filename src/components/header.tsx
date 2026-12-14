@@ -1,12 +1,14 @@
-import { CalendarClock, Check, Clock, Database, FileDown, FileUp, LogOut, ShieldCheck, User, X } from 'lucide-react';
+import { CalendarClock, Check, Clock, Database, FileDown, FileUp, History, LogOut, PanelsTopLeft, ShieldCheck, User, X } from 'lucide-react';
 import { useEffect, useRef, useState, type ChangeEvent, type CSSProperties } from 'react';
-import type { Settings } from '../types/member';
+import type { Settings, Member } from '../types/member';
+import type { UpdateCheck } from '../hooks/useUpdateCheck';
 import type { TempleAccount } from '../service/firebaseSyncService';
 import { AutoSmsSettingsModal } from './ui/autoSmsSettingsModal';
 import { Button } from './ui/button';
 import { ConfirmModal } from './ui/confirmModal';
 import { MdbSyncModal } from './ui/mdbSyncModal';
 import { MdbSyncLogsModal } from './ui/mdbSyncLogsModal';
+import { RestoreRosterModal } from './ui/restoreRosterModal';
 
 interface Props {
   settings: Settings;
@@ -14,9 +16,12 @@ interface Props {
   hasMembers: boolean;
   onOpenSolapiSetup: () => void;
   onOpenSmsHistory: () => void;
+  onOpenLabels: () => void;
   solapiBalance?: number | null;
   onMdbSynced: (options?: { clear?: boolean }) => void | Promise<void>;
-  onUploadExcel: (file: File) => Promise<number>;
+  updateCheck: UpdateCheck;
+  onRestored: () => Promise<void>;
+  onUploadExcel: (rows: Member[]) => Promise<number>;
   onExportExcel: () => Promise<number>;
   locations?: string[];
   account?: TempleAccount | null;
@@ -41,13 +46,15 @@ const fontSizeOptions = [
   { label: '아주크게', value: 20 },
 ];
 
-const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onOpenSmsHistory, solapiBalance, onMdbSynced, onUploadExcel, onExportExcel, locations = [], account, onLogout }: Props) => {
+const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onOpenSmsHistory, onOpenLabels, solapiBalance, onMdbSynced, updateCheck, onRestored, onUploadExcel, onExportExcel, locations = [], account, onLogout }: Props) => {
   const [isColorModalOpen, setIsColorModalOpen] = useState(false);
   const [isFontModalOpen, setIsFontModalOpen] = useState(false);
   const [isAutoSmsModalOpen, setIsAutoSmsModalOpen] = useState(false);
   const [isMdbModalOpen, setIsMdbModalOpen] = useState(false);
   const [isMdbLogsModalOpen, setIsMdbLogsModalOpen] = useState(false);
+  const [isRestoreOpen, setIsRestoreOpen] = useState(false);
   const [pendingExcelFile, setPendingExcelFile] = useState<File | null>(null);
+  const [previewRows, setPreviewRows] = useState<Member[] | null>(null);
   const [isExcelImportModalOpen, setIsExcelImportModalOpen] = useState(false);
   const [isExcelImporting, setIsExcelImporting] = useState(false);
   const [excelImportError, setExcelImportError] = useState('');
@@ -90,7 +97,7 @@ const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onO
     setIsFontModalOpen(false);
   };
 
-  const handleExcelFileSelected = (event: ChangeEvent<HTMLInputElement>) => {
+  const handleExcelFileSelected = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file) return;
@@ -106,17 +113,27 @@ const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onO
     }
     setPendingExcelFile(file);
     setExcelImportError('');
+    setPreviewRows(null);
     setIsExcelImportModalOpen(true);
+    setIsExcelImporting(true);
+    try {
+      const { parseExcel } = await import('../service/excelService');
+      setPreviewRows(await parseExcel(file));
+    } catch (error) {
+      setExcelImportError(error instanceof Error ? error.message : '엑셀 명단을 확인할 수 없습니다.');
+    } finally {
+      setIsExcelImporting(false);
+    }
   };
 
   const handleExcelImport = async () => {
-    if (!pendingExcelFile) return;
+    if (!previewRows || isExcelImporting) return;
     setIsExcelImporting(true);
     setExcelImportError('');
     try {
-      const count = await onUploadExcel(pendingExcelFile);
+      const count = await onUploadExcel(previewRows);
       setIsExcelImportModalOpen(false);
-      setPendingExcelFile(null);
+      setPendingExcelFile(null); setPreviewRows(null);
       setModalState({
         isOpen: true,
         title: '엑셀 가져오기 완료',
@@ -190,7 +207,7 @@ const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onO
   return (
     <div className="menu-font-scope relative" style={menuFontStyle}>
       {/* 우측 상단 솔라피 잔액, 로그인 계정 및 버전 표시 */}
-      <div className="mb-3 flex flex-wrap items-center justify-end gap-2">
+      <div className="mb-1.5 lg:mb-3 flex flex-wrap items-center justify-end gap-2">
         <span
           className="text-[11px] font-semibold text-slate-400 bg-slate-100/80 border border-slate-200/80 rounded-full px-2.5 py-1 select-none"
           title={`현재 버전: v${appVersion}`}
@@ -203,14 +220,14 @@ const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onO
           </div>
         )}
         {account && (
-          <div className="flex items-center gap-2 bg-white border border-slate-200 rounded-full pl-3 pr-2 py-1 shadow-sm">
-            <User className="w-3.5 h-3.5 text-slate-500" />
-            <span className="text-xs font-semibold text-slate-700">{account.templeName}</span>
+          <div className="flex max-w-full items-center gap-2 bg-white border border-slate-200 rounded-full pl-3 pr-2 py-1 shadow-sm">
+            <User className="w-3.5 h-3.5 shrink-0 text-slate-500" />
+            <span className="truncate text-xs font-semibold text-slate-700" title={account.templeName}>{account.templeName}</span>
             {onLogout && (
               <button
                 type="button"
                 onClick={onLogout}
-                className="flex items-center gap-1 px-2 py-0.5 rounded-full text-xs text-slate-500 hover:text-red-600 hover:bg-red-50 transition-colors"
+                className="flex shrink-0 items-center gap-1 px-2 py-0.5 rounded-full text-xs text-slate-500 hover:text-red-600 hover:bg-red-50 transition-colors"
                 title="로그아웃"
               >
                 <LogOut className="w-3 h-3" />
@@ -223,12 +240,14 @@ const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onO
 
 
       {/* 헤더 메뉴바 영역 */}
-      <div className="flex flex-wrap items-center justify-start w-full gap-4 pb-2 mb-2 border-b border-slate-100">
+      <div className="flex flex-wrap items-center justify-start w-full gap-4 pb-2 mb-2 border-b border-slate-100
+        max-[1500px]:gap-2 max-[1500px]:[&_button]:px-2 max-[1367px]:[&_button]:px-1.5
+        max-lg:mb-1 max-lg:pb-1 max-lg:[&>div]:gap-0.5 max-lg:[&_button]:py-1 max-lg:[&_button]:gap-1">
         
         {/* 데이터 관리 박스 */}
         <div className="flex flex-col gap-1.5">
           <span className="text-xs font-bold text-slate-500 px-1">데이터 관리</span>
-          <div className="flex items-center bg-white border border-slate-200 rounded-lg shadow-sm p-1">
+          <div className="flex flex-wrap items-center bg-white border border-slate-200 rounded-lg shadow-sm p-1">
             <button
               className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 rounded-md transition-colors group"
               onClick={() => setIsMdbModalOpen(true)}
@@ -253,6 +272,16 @@ const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onO
               <FileDown className="w-3.5 h-3.5 text-emerald-600 group-hover:scale-110 transition-transform" />
               <span>엑셀 백업</span>
             </button>
+            <div className="w-px h-4 bg-slate-200 mx-1"></div>
+            <button
+              type="button"
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 rounded-md transition-colors group"
+              aria-haspopup="dialog"
+              onClick={() => setIsRestoreOpen(true)}
+            >
+              <History className="w-3.5 h-3.5 text-blue-600 group-hover:scale-110 transition-transform" />
+              <span>명단 복원</span>
+            </button>
             <input
               ref={excelInputRef}
               type="file"
@@ -276,7 +305,7 @@ const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onO
           <span className="text-xs font-bold text-slate-500 px-1 flex items-center gap-2">
             문자 관리
           </span>
-          <div className="flex items-center bg-white border border-slate-200 rounded-lg shadow-sm p-1">
+          <div className="flex flex-wrap items-center bg-white border border-slate-200 rounded-lg shadow-sm p-1">
             <button
               className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 rounded-md transition-colors group"
               onClick={() => setIsAutoSmsModalOpen(true)}
@@ -306,7 +335,7 @@ const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onO
         {/* 시스템 설정 박스 */}
         <div className="flex flex-col gap-1.5">
           <span className="text-xs font-bold text-slate-500 px-1">시스템 설정</span>
-          <div className="flex items-center bg-white border border-slate-200 rounded-lg shadow-sm p-1">
+          <div className="flex flex-wrap items-center bg-white border border-slate-200 rounded-lg shadow-sm p-1">
             <button
               className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 rounded-md transition-colors group"
               onClick={openColorModal}
@@ -321,6 +350,21 @@ const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onO
             >
               <CalendarClock className="w-3.5 h-3.5 text-blue-500 group-hover:scale-110 transition-transform" />
               <span>폰트 설정</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <span className="text-xs font-bold text-blue-700 px-1">전자라벨</span>
+          <div className="flex items-center bg-blue-50 border border-blue-200 rounded-lg shadow-sm p-1">
+            <button
+              type="button"
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 rounded-md transition-colors group"
+              aria-haspopup="dialog"
+              onClick={onOpenLabels}
+            >
+              <PanelsTopLeft className="w-3.5 h-3.5 group-hover:scale-110 transition-transform" />
+              <span>전체 명패 목록</span>
             </button>
           </div>
         </div>
@@ -341,12 +385,12 @@ const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onO
             </div>
             
             <div className="p-6 space-y-6 max-h-[60vh] overflow-y-auto custom-scrollbar">
-              {[
+              {([
                 { key: 'safeColor', label: '사용중 (안전)', desc: '만료가 한 달 이상 남은 상태' },
                 { key: 'warningColor', label: '1달 전 (주의)', desc: '만료가 1개월 이내로 남은 상태' },
                 { key: 'criticalColor', label: '2주 전 (위험)', desc: '만료가 2주 이내로 임박한 상태' },
                 { key: 'expiredColor', label: '종료 (만료)', desc: '이미 기간이 만료된 상태' }
-              ].map((setting) => (
+              ] as const).map((setting) => (
                 <div key={setting.key} className="space-y-3">
                   <div>
                     <div className="font-semibold text-slate-800">{setting.label}</div>
@@ -358,15 +402,15 @@ const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onO
                         key={color.value}
                         onClick={() => setEditSettings({ ...editSettings, [setting.key]: color.value })}
                         className={`flex flex-col items-center gap-1.5 p-2 rounded-xl border-2 transition-all ${
-                          (editSettings as any)[setting.key] === color.value 
+                          editSettings[setting.key] === color.value
                             ? 'border-blue-500 bg-blue-50 shadow-sm scale-[1.02]' 
                             : 'border-slate-100 hover:border-blue-200 hover:bg-slate-50'
                         }`}
                       >
                         <div className={`w-6 h-6 rounded-full bg-gradient-to-br ${color.value} shadow-sm flex items-center justify-center`}>
-                          {(editSettings as any)[setting.key] === color.value && <Check className="w-3 h-3 text-white" />}
+                          {editSettings[setting.key] === color.value && <Check className="w-3 h-3 text-white" />}
                         </div>
-                        <span className={`text-[10px] font-semibold ${(editSettings as any)[setting.key] === color.value ? 'text-blue-700' : 'text-slate-600'}`}>
+                        <span className={`text-[10px] font-semibold ${editSettings[setting.key] === color.value ? 'text-blue-700' : 'text-slate-600'}`}>
                           {color.name}
                         </span>
                       </button>
@@ -443,44 +487,59 @@ const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onO
                 variant="ghost"
                 size="icon"
                 disabled={isExcelImporting}
-                onClick={() => { setIsExcelImportModalOpen(false); setPendingExcelFile(null); }}
+                onClick={() => { setIsExcelImportModalOpen(false); setPendingExcelFile(null); setPreviewRows(null); }}
               >
                 <X className="w-5 h-5 text-slate-500" />
               </Button>
             </div>
             <div className="p-6 space-y-4 text-sm text-slate-600">
               <p>첫 번째 시트의 첫 행을 컬럼명으로 읽습니다. 엑셀과 MDB 데이터는 함께 사용하지 않으며, 이 파일을 가져오면 현재 화면의 회원 데이터가 교체됩니다.</p>
-              {hasMembers && <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-amber-800">현재 화면의 회원 데이터와 MDB 자동 동기화 설정이 초기화됩니다. 선택한 엑셀 원본 파일과 MDB 원본 파일은 수정하지 않습니다.</p>}
+              {previewRows && (
+                <div className="rounded-lg bg-slate-50 p-3">
+                  <p className="font-semibold">가져올 명단 {previewRows.length.toLocaleString()}건</p>
+                  <p className="mt-1 break-words">첫 3행 · {previewRows.slice(0, 3).map(row =>
+                    row.name || row['신도번호'] || row['인등번호'] || (row.phone ? '연락처 끝 ' + row.phone.slice(-4) : '이름 없음')
+                  ).join(' / ')}</p>
+                </div>
+              )}
+              {hasMembers && <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-amber-800">현재 명단을 교체하고 MDB 연동을 해제합니다. 교체 직전 명단 하나만 보관하며 ‘명단 복원’에서 되돌릴 수 있습니다. 엑셀과 MDB 원본 파일은 수정하지 않습니다.</p>}
               {excelImportError && <p className="rounded-lg border border-red-200 bg-red-50 p-3 text-red-700">{excelImportError}</p>}
             </div>
             <div className="px-6 py-4 border-t bg-slate-50 flex justify-end gap-2">
-              <Button variant="ghost" disabled={isExcelImporting} onClick={() => { setIsExcelImportModalOpen(false); setPendingExcelFile(null); }}>
+              <Button variant="ghost" disabled={isExcelImporting} onClick={() => { setIsExcelImportModalOpen(false); setPendingExcelFile(null); setPreviewRows(null); }}>
                 취소
               </Button>
-              <Button className="bg-slate-900 text-white hover:bg-slate-800" disabled={isExcelImporting} onClick={handleExcelImport}>
-                {isExcelImporting ? '가져오는 중...' : hasMembers ? '기존 데이터를 교체' : '가져오기'}
+              <Button className="bg-slate-900 text-white hover:bg-slate-800" disabled={isExcelImporting || !previewRows} onClick={handleExcelImport}>
+                {isExcelImporting ? (previewRows ? '가져오는 중...' : '명단 확인 중...') : hasMembers ? '기존 데이터를 교체' : '가져오기'}
               </Button>
             </div>
           </div>
         </div>
       )}
 
-      <AutoSmsSettingsModal 
-        isOpen={isAutoSmsModalOpen} 
+      {isRestoreOpen && <RestoreRosterModal
+        account={account}
+        onClose={() => setIsRestoreOpen(false)}
+        onRestored={onRestored}
+      />}
+      {isAutoSmsModalOpen && <AutoSmsSettingsModal
+        isOpen
+        updatePending={updateCheck.pending}
         onClose={() => setIsAutoSmsModalOpen(false)}
         locations={locations.filter(l => l !== '전체')}
-      />
+      />}
 
       <MdbSyncModal
         isOpen={isMdbModalOpen}
         onClose={() => setIsMdbModalOpen(false)}
         onSynced={onMdbSynced}
+        updateCheck={updateCheck}
         hasMembers={hasMembers}
       />
-      <MdbSyncLogsModal
-        isOpen={isMdbLogsModalOpen}
+      {isMdbLogsModalOpen && <MdbSyncLogsModal
+        isOpen
         onClose={() => setIsMdbLogsModalOpen(false)}
-      />
+      />}
       <ConfirmModal
         isOpen={modalState?.isOpen || false}
         title={modalState?.title || ''}

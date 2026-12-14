@@ -123,6 +123,8 @@ async function streamMdbRows(config, { since, afterReceiveMemberId = 0, pageSize
     `--pageSize=${pageSize}`,
   ];
   if (since) args.push(`--since=${since}`);
+  if (handlers.onPayments) args.push('--includePayments=1');
+  if (handlers.checkParticipants) args.push('--checkParticipants=1');
   if (afterReceiveMemberId > 0) args.push(`--afterReceiveMemberId=${afterReceiveMemberId}`);
 
   const child = spawn(getMdbReaderPath(), args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -158,6 +160,8 @@ async function streamMdbRows(config, { since, afterReceiveMemberId = 0, pageSize
       }
       if (event.type === 'page') {
         await handlers.onPage?.(event, child);
+      } else if (event.type === 'payments' && handlers.onPayments) {
+        handlers.onPayments(event.rows);
       } else if (event.type === 'complete') {
         complete = event;
       } else {
@@ -207,7 +211,12 @@ function Write-JsonResult($value) {
 }
 function Open-MdbConnection {
   $conn = New-Object -ComObject ADODB.Connection
-  $conn.Open("Provider=Microsoft.Jet.OLEDB.4.0;Data Source=$path;Jet OLEDB:Database Password=$password;")
+  $options = New-Object System.Data.OleDb.OleDbConnectionStringBuilder
+  $options.Provider = 'Microsoft.Jet.OLEDB.4.0'
+  $options['Data Source'] = $path
+  $options['Jet OLEDB:Database Password'] = $password
+  $options['Mode'] = 'Read'
+  $conn.Open($options.ConnectionString)
   return $conn
 }
 function DbValue($recordset, $name) {
@@ -339,9 +348,18 @@ try {
     exit 0
   }
 
+  # 동참자별 삭제 열이 없는 MDB도 지원한다. 삭제 행은 증분 처리에 필요하다.
+  $rmDeleted = '0'
+  $schema = $conn.Execute('SELECT * FROM [ReceiveMember] WHERE 1=0')
+  try {
+    for ($i = 0; $i -lt $schema.Fields.Count; $i++) {
+      if ($schema.Fields.Item($i).Name -eq 'Deleted') { $rmDeleted = 'rm.[Deleted]'; break }
+    }
+  } finally { $schema.Close() }
   $sql = @"
 SELECT
   rm.ReceiveMemberID,
+  $rmDeleted AS RmDeleted,
   rm.ReceiveID,
   rm.MemberID,
   rm.LocID,
@@ -405,6 +423,8 @@ ORDER BY rm.ReceiveMemberID DESC
     $category = StringValue $rs 'Category'
     $subCategory = StringValue $rs 'SubCategory'
     $locationName = (@($locCategory, $locLocation, $receiveName, $category, $subCategory) | Where-Object { $_ -and [string]$_ -ne '' } | Select-Object -First 1)
+    $lampNumber = ([string](StringValue $rs 'LocNum')).Trim()
+    if ($lampNumber -eq '0') { $lampNumber = '' }
     $memberName = StringValue $rs 'MemberName'
     if (-not $memberName) { $memberName = StringValue $rs 'RmMemberName' }
     $familyHolder = StringValue $rs 'FamilyHolderName'
@@ -414,7 +434,9 @@ ORDER BY rm.ReceiveMemberID DESC
     $updatedCandidates = @((DbValue $rs 'RmUpdatedt'), (DbValue $rs 'ReceiveUpdatedt'), (DbValue $rs 'MemberUpdatedt')) | Where-Object { $_ -and -not [System.DBNull]::Value.Equals($_) }
     $updatedAt = ''
     if ($updatedCandidates.Count -gt 0) { $updatedAt = ([datetime]($updatedCandidates | Sort-Object -Descending | Select-Object -First 1)).ToString('o') }
-    $deleted = ((DbValue $rs 'ReceiveDeleted') -eq $true -or (DbValue $rs 'ReceiveDeleted') -eq -1 -or (DbValue $rs 'MemberDeleted') -eq $true -or (DbValue $rs 'MemberDeleted') -eq -1)
+    $deleted = ([string](DbValue $rs 'RmDeleted') -in 'True','1','-1' -or
+                [string](DbValue $rs 'ReceiveDeleted') -in 'True','1','-1' -or
+                [string](DbValue $rs 'MemberDeleted') -in 'True','1','-1')
 
     $row = [ordered]@{
       source = 'mdb'
@@ -427,8 +449,9 @@ ORDER BY rm.ReceiveMemberID DESC
       name = $memberName
       phone = $phone
       status = '활동'
-      '인등번호' = if ((StringValue $rs 'LocNum') -and (StringValue $rs 'LocNum') -ne '0') { StringValue $rs 'LocNum' } else { StringValue $rs 'ReceiveMemberID' }
-      '위치명' = $locationName
+      '인등번호' = $lampNumber
+      mdbHasLampNumber = $lampNumber.Length -gt 0
+      '위치명' = [string]$locationName
       '등록일' = if (StringValue $rs 'Startdt') { StringValue $rs 'Startdt' } else { DateLabel (DbValue $rs 'ReceiveCreatedt') }
       '신도번호' = if ((StringValue $rs 'MemberNumber')) { StringValue $rs 'MemberNumber' } elseif ((StringValue $rs 'MemberNo') -and (StringValue $rs 'MemberNo') -ne '0') { StringValue $rs 'MemberNo' } else { StringValue $rs 'MemberID' }
       '대주' = $familyHolder
@@ -451,6 +474,9 @@ ORDER BY rm.ReceiveMemberID DESC
       '접수명' = $receiveName
       '분류' = $category
       '세부분류' = $subCategory
+    }
+    if (${options.checkParticipants ? '$true' : '$false'}) {
+      $row['mdbParticipantDeleted'] = if ($rmDeleted -eq '0') { $null } else { [string](DbValue $rs 'RmDeleted') -in 'True','1','-1' }
     }
     $rows.Add([pscustomobject]$row)
     $rs.MoveNext()
@@ -480,7 +506,16 @@ ORDER BY rm.ReceiveMemberID DESC
     }
   }
 
-  Write-JsonResult @{ ok = $true; total = $total; rows = @($rows.ToArray()); syncedAt = (Get-Date).ToString('o') }
+  $payments = New-Object 'System.Collections.Generic.List[object]'
+  if ($since) {
+    $payRs = $conn.Execute("SELECT ReceiveID, MAX(ReceiveYr * 100 + ReceiveMon) AS LastYm FROM [ReceiveCollectMonth] WHERE ReceiveID > 0 GROUP BY ReceiveID")
+    while (-not $payRs.EOF) {
+      $payments.Add(@([int]$payRs.Fields.Item('ReceiveID').Value, [int]$payRs.Fields.Item('LastYm').Value))
+      $payRs.MoveNext()
+    }
+    $payRs.Close()
+  }
+  Write-JsonResult @{ ok = $true; total = $total; rows = @($rows.ToArray()); payments = $payments; syncedAt = (Get-Date).ToString('o') }
 } catch {
   Write-JsonResult @{ ok = $false; error = $_.Exception.Message }
   exit 0
@@ -510,46 +545,90 @@ function getDateWithGrace(value, graceMs = 2 * 60 * 1000) {
   return new Date(date.getTime() - graceMs);
 }
 
-module.exports = function setupMdbService(ipcMain, memberRepository, settingsStore, app) {
+module.exports = function setupMdbService(ipcMain, memberRepository, settingsStore, app, restoreSafety, update) {
+  let disposed = false;
   let syncTimer = null;
   let debounceTimer = null;
   let activeMdbReader = null;
   let isSyncing = false;
   let syncGeneration = 0;
-  let lastObservedMtimeMs = 0;
-  let lastStatus = {
-    state: 'idle',
-    message: 'MDB 동기화 대기 중',
-    syncedAt: settingsStore.get('mdbSync.lastSyncAt') || '',
-    rowCount: settingsStore.get('mdbSync.lastRowCount') || 0,
-    error: '',
+  let catchUpRequired = false;
+  let correctionDue = false;
+  let lastObservedMtimeMs;
+  let retry = null;
+  let pendingConfig = memberRepository.getMeta('pendingMdbConfig');
+  let disconnectPending = memberRepository.getMeta('pendingMdbDisconnect') === '1';
+  let restorePending = memberRepository.getMeta('pendingRestoreSmsPause') === '1';
+
+  // 설정 파일과 SQLite의 원자적 갱신을 연결하는 복구 표식.
+  // 비밀번호는 기존과 같이 설정 파일에만 두고, DB에는 커밋된 설정 ID만 남긴다.
+  const finishChanges = () => {
+    // 복원은 DB 교체가 끝난 뒤에만 발송 설정을 끈다. 두 설정 파일을 모두
+    // 정리하기 전에 종료되면 DB 표식을 보고 다음 로그인 때 같은 작업을 반복한다.
+    if (restorePending) restoreSafety.pauseAutoSms();
+    if (disconnectPending) {
+      settingsStore.set('mdbSync', { ...DEFAULT_CONFIG });
+      memberRepository.setMeta('pendingMdbDisconnect', '0');
+      disconnectPending = false;
+    } else if (pendingConfig) {
+      const pending = settingsStore.get('mdbPending');
+      if (pending?.id !== pendingConfig || !pending.config?.filePath) {
+        throw new Error('완료되지 않은 MDB 연결 설정을 복구할 수 없습니다.');
+      }
+      settingsStore.set('mdbSync', pending.config);
+      memberRepository.setMeta('pendingMdbConfig', '');
+      pendingConfig = '';
+    }
+    if (restorePending) {
+      memberRepository.setMeta('pendingRestoreSmsPause', '0');
+      restorePending = false;
+    }
+    if (settingsStore.get('mdbPending')) {
+      try { settingsStore.delete('mdbPending'); } catch { /* 완료한 임시 설정은 다음 실행 때 정리 */ }
+    }
   };
+  const recoveryPending = () => Boolean(disconnectPending || pendingConfig || restorePending);
+  const recoveryMessage = '명단 변경은 저장됐지만 연동 설정을 마치지 못해 문자 발송을 보류합니다. 디스크 공간과 쓰기 권한을 확인하고 앱을 다시 열어 주세요.';
+  try { finishChanges(); } catch (error) {
+    console.error(recoveryMessage, error);
+  }
 
   const getConfig = (includePassword = false) => {
-    const saved = settingsStore.get('mdbSync') || {};
+    const saved = recoveryPending() ? {} : settingsStore.get('mdbSync') || {};
     return toPlainConfig({ ...DEFAULT_CONFIG, ...saved }, includePassword);
   };
 
-  const saveConfig = (nextConfig) => {
-    const previous = settingsStore.get('mdbSync') || {};
-    const merged = {
-      ...DEFAULT_CONFIG,
-      ...previous,
-      ...nextConfig,
-      password: nextConfig.password ? nextConfig.password : previous.password || '',
-      pollIntervalSeconds: normalizeSeconds(nextConfig.pollIntervalSeconds || previous.pollIntervalSeconds, DEFAULT_CONFIG.pollIntervalSeconds, 3),
-      updateScanIntervalSeconds: normalizeSeconds(
-        nextConfig.updateScanIntervalSeconds || previous.updateScanIntervalSeconds,
-        DEFAULT_CONFIG.updateScanIntervalSeconds,
-        30,
-      ),
+  const makeConfig = (patch) => {
+    const previous = getConfig(true);
+    const filePath = patch.filePath ?? previous.filePath;
+    return {
+      filePath,
+      keyword: patch.keyword ?? previous.keyword,
+      enabled: patch.enabled ?? previous.enabled,
+      password: patch.password || (previous.filePath === filePath ? previous.password : ''),
+      pollIntervalSeconds: normalizeSeconds(patch.pollIntervalSeconds ?? previous.pollIntervalSeconds, DEFAULT_CONFIG.pollIntervalSeconds, 3),
+      updateScanIntervalSeconds: normalizeSeconds(patch.updateScanIntervalSeconds ?? previous.updateScanIntervalSeconds, DEFAULT_CONFIG.updateScanIntervalSeconds, 30),
     };
-    settingsStore.set('mdbSync', merged);
-    restartPolling();
-    return toPlainConfig(merged);
+  };
+  let lastStatus = {
+    state: recoveryPending() ? 'error' : 'idle',
+    message: recoveryPending() ? recoveryMessage : 'MDB 동기화 대기 중',
+    syncedAt: recoveryPending() ? '' : settingsStore.get('mdbSync.lastSyncAt') || '',
+    rowCount: recoveryPending() ? 0 : update?.status().corrected && getConfig().filePath
+      ? memberRepository.count() : settingsStore.get('mdbSync.lastRowCount') || 0,
+    error: recoveryPending() ? recoveryMessage : '',
   };
 
-  const deactivateMdbSync = () => {
+  const canSend = () => {
+    if (disposed || recoveryPending() || update?.pending() || isSyncing || catchUpRequired || correctionDue) return false;
+    try {
+      const config = getConfig();
+      if (!config.enabled) return true;
+      return !!config.filePath && fs.statSync(config.filePath).mtimeMs === lastObservedMtimeMs;
+    } catch { return false; }
+  };
+
+  const stopPolling = () => {
     // 이미 실행 중인 MDB 읽기가 완료되더라도 이후 DB에 반영하지 못하게 한다.
     syncGeneration += 1;
     if (syncTimer) {
@@ -560,33 +639,22 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
       clearTimeout(debounceTimer);
       debounceTimer = null;
     }
-    if (activeMdbReader && !activeMdbReader.killed) {
-      activeMdbReader.kill();
-    }
+    if (activeMdbReader && !activeMdbReader.killed) activeMdbReader.kill();
     lastObservedMtimeMs = 0;
-    // 엑셀을 원본으로 선택한 뒤 이전 MDB 감시가 다시 데이터를 섞어 넣지 않도록
-    // MDB 연결 정보와 동기화 커서를 함께 제거한다. MDB 파일 자체는 전혀 수정하지 않는다.
-    settingsStore.set('mdbSync', { ...DEFAULT_CONFIG });
-    emitStatus({ state: 'idle', message: 'MDB 연동 해제됨', rowCount: 0, syncedAt: '', error: '' });
   };
 
   const emitStatus = (patch) => {
-    lastStatus = { ...lastStatus, ...patch };
+    if (disposed) return;
+    lastStatus = { ...lastStatus, autoChanged: false, canSend: patch.state === 'idle' && !recoveryPending(), ...patch };
+    if (update?.pending()) lastStatus.canSend = false;
     BrowserWindow.getAllWindows().forEach((window) => {
-      window.webContents.send('mdb-sync-status', lastStatus);
+      if (!window.isDestroyed()) window.webContents.send('mdb-sync-status', lastStatus, ipcMain.sessionId);
     });
   };
 
   const getStoredMaxReceiveMemberId = () => {
     const value = Number(settingsStore.get('mdbSync.maxReceiveMemberId') || 0);
     return Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0;
-  };
-
-  const rememberMaxReceiveMemberId = (rows, { reset = false } = {}) => {
-    const rowMax = getMaxReceiveMemberId(rows);
-    const nextMax = reset ? rowMax : Math.max(getStoredMaxReceiveMemberId(), rowMax);
-    settingsStore.set('mdbSync.maxReceiveMemberId', nextMax);
-    return nextMax;
   };
 
   const getUpdateScanCursor = () => (
@@ -634,453 +702,377 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
     return result.error;
   };
 
-  const rememberSyncMeta = ({ syncedAt, rowCount, elapsedMs }) => {
-    settingsStore.set('mdbSync.lastSyncAt', syncedAt);
-    settingsStore.set('mdbSync.lastRowCount', rowCount);
-    settingsStore.set('mdbSync.lastElapsedMs', elapsedMs);
-  };
+  const syncNow = async (draft) => {
+    const manual = Boolean(draft);
+    if (disposed) return { ok: false, cancelled: true };
+    if (recoveryPending()) return { ok: false, error: recoveryMessage };
+    if (!manual && update?.pending()) return { ok: false, error: update.status().message };
+    if (isSyncing) return { ok: false, error: '이미 MDB 동기화가 진행 중입니다.' };
 
-  const syncNow = async ({ reason = 'manual', incremental = false } = {}) => {
-    const config = getConfig(true);
-    if (!config.filePath) {
-      return { ok: false, error: 'MDB 파일을 먼저 선택해 주세요.' };
-    }
-    if (!fs.existsSync(config.filePath)) {
-      return { ok: false, error: '선택한 MDB 파일을 찾을 수 없습니다.' };
-    }
-    if (isSyncing) {
-      return { ok: false, error: '이미 MDB 동기화가 진행 중입니다.' };
-    }
-
-    isSyncing = true;
+    const config = draft || getConfig(true);
+    const active = getConfig();
+    const startedAt = Date.now();
+    const scanStartedAt = new Date(startedAt).toISOString();
     const runGeneration = syncGeneration;
-    const isStaleSync = () => runGeneration !== syncGeneration;
-    const cancelledResult = () => ({ ok: false, cancelled: true, error: 'MDB 연동이 해제되었습니다.' });
-    emitStatus({ state: 'syncing', message: reason === 'auto' ? 'MDB 변경 감지, 동기화 준비 중...' : 'MDB 파일에서 데이터를 읽고 분석하는 중입니다...', error: '' });
+    const stale = () => disposed || runGeneration !== syncGeneration;
+    const checkActive = () => {
+      if (stale()) throw new Error('MDB 동기화가 취소되었습니다.');
+    };
+    isSyncing = true;
+    let autoChanged = false;
+    let initialMtime;
+    emitStatus({ state: 'syncing', message: manual ? 'MDB 파일에서 데이터를 읽고 분석하는 중입니다...' : 'MDB 변경 사항을 확인하고 있습니다...', error: '' });
     try {
-      const startedAt = Date.now();
-      const runFullSync = async () => {
-        if (hasMdbReader()) {
-          const syncId = `mdb-full-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-          let totalTarget = 0;
-          let totalFetched = 0;
-          let syncedAt = new Date().toISOString();
-          let maxReceiveMemberId = 0;
-          let storageChecked = false;
-          memberRepository.beginMdbFullSync(syncId);
-          try {
-            const complete = await streamMdbRows(config, { pageSize: MDB_SYNC_PAGE_SIZE }, {
-              onChild: (child) => { activeMdbReader = child; },
-              onPage: async (event, child) => {
-                if (isStaleSync()) {
-                  if (child && !child.killed) child.kill();
-                  throw new Error('MDB 동기화가 취소되었습니다.');
-                }
-                const rows = normalizeRows(event.rows);
-                totalTarget = Number(event.total || totalTarget || 0);
-                if (!storageChecked && rows.length > 0 && totalTarget > 0 && memberRepository.getStorageInfo) {
-                  const storage = memberRepository.getStorageInfo();
-                  if (storage?.availableBytes) {
-                    const bytesPerRow = Buffer.byteLength(JSON.stringify(rows), 'utf8') / rows.length;
-                    // staging + 기존 DB + WAL 여유분을 포함한 보수적 추정치다.
-                    const requiredBytes = Math.ceil(
-                      (bytesPerRow * totalTarget * 1.35)
-                      + (storage.databaseBytes * 1.2)
-                      + (128 * 1024 * 1024),
-                    );
-                    if (storage.availableBytes < requiredBytes) {
-                      throw new Error(`MDB 동기화에 필요한 디스크 공간이 부족합니다. 약 ${Math.ceil(requiredBytes / 1024 / 1024).toLocaleString()}MB 이상 확보한 뒤 다시 시도해 주세요.`);
-                    }
-                  }
-                  storageChecked = true;
-                }
-                totalFetched += rows.length;
-                maxReceiveMemberId = Math.max(maxReceiveMemberId, getMaxReceiveMemberId(rows));
-                memberRepository.stageMdbRows(syncId, rows);
-                syncedAt = event.syncedAt || syncedAt;
-                emitStatus({
-                  state: 'syncing',
-                  message: `데이터 읽는 중... (${totalFetched.toLocaleString()} / ${totalTarget.toLocaleString()}건)`,
-                  rowCount: totalFetched,
-                  error: '',
-                });
-              },
-            });
-            activeMdbReader = null;
-            if (isStaleSync()) {
-              memberRepository.discardMdbFullSync(syncId);
-              return cancelledResult();
-            }
-            const mdbRowCount = memberRepository.commitMdbFullSync(syncId);
-            syncedAt = complete.syncedAt || syncedAt;
-            settingsStore.set('mdbSync.maxReceiveMemberId', maxReceiveMemberId);
-            settingsStore.set('mdbSync.lastFullSyncAt', syncedAt);
-            settingsStore.set('mdbSync.lastUpdateScanAt', syncedAt);
-            const elapsedMs = Date.now() - startedAt;
-            rememberSyncMeta({ syncedAt, rowCount: mdbRowCount, elapsedMs });
-            emitStatus({
-              state: 'idle',
-              message: `MDB 동기화 완료: ${mdbRowCount.toLocaleString()}건`,
-              syncedAt,
-              rowCount: mdbRowCount,
-              elapsedMs,
-              error: '',
-            });
-            return { ok: true, rowCount: mdbRowCount, sourceRows: totalFetched, total: totalTarget, incremental: false, elapsedMs, syncedAt, maxReceiveMemberId };
-          } catch (error) {
-            activeMdbReader = null;
-            memberRepository.discardMdbFullSync(syncId);
-            if (isStaleSync()) return cancelledResult();
-            throw error;
-          }
-        }
-
-        // 전용 Reader가 없는 개발/복구 환경의 PowerShell fallback 경로.
-        let lastId = 0;
-        let totalFetched = 0;
-        let totalTarget = 0;
-        let mdbRowCount = 0;
-        let maxReceiveMemberId = 0;
-        let syncedAt = new Date().toISOString();
-        let errorMsg = null;
-        
-        while (true) {
-          const result = await readMdbRows(config, { afterReceiveMemberId: lastId, maxRows: 10000 });
-          if (isStaleSync()) return cancelledResult();
-          if (!result.ok) {
-            errorMsg = getFailureMessage(result);
-            break;
-          }
-          if (totalTarget === 0) totalTarget = result.total || 0;
-
-          // 첫 MDB 읽기가 성공한 뒤에만 기존 원본의 화면 데이터를 교체한다.
-          // 행이 0건인 MDB도 정상적인 새 원본으로 취급하여 이전 목록을 남기지 않는다.
-          if (totalFetched === 0) {
-            memberRepository.upsertMdbRows([], { fullSync: true });
-          }
-          
-          if (result.rows && result.rows.length > 0) {
-            const rows = normalizeRows(result.rows);
-            // UPSERT in chunks
-            mdbRowCount = memberRepository.upsertMdbRows(rows, { fullSync: false });
-            maxReceiveMemberId = Math.max(maxReceiveMemberId, rememberMaxReceiveMemberId(rows, { reset: totalFetched === 0 }));
-            
-            totalFetched += result.rows.length;
-            lastId = result.rows.reduce((max, r) => Math.max(max, r.mdbReceiveMemberId), lastId);
-            
-            syncedAt = result.syncedAt || syncedAt;
-            emitStatus({ 
-              state: 'syncing', 
-              message: `데이터 읽는 중... (${totalFetched.toLocaleString()} / ${totalTarget.toLocaleString()}건)`, 
-              error: '' 
-            });
-            
-            if (result.rows.length < 10000) {
-              break; // No more rows
-            }
-          } else {
-            break;
-          }
-        }
-        
-        if (errorMsg && totalFetched === 0) {
-          emitStatus({ state: 'error', message: errorMsg, error: errorMsg });
-          return { ok: false, error: errorMsg };
-        }
-
-        const elapsedMs = Date.now() - startedAt;
-        settingsStore.set('mdbSync.lastFullSyncAt', syncedAt);
-        settingsStore.set('mdbSync.lastUpdateScanAt', syncedAt);
-        rememberSyncMeta({ syncedAt, rowCount: mdbRowCount, elapsedMs });
-        
-        emitStatus({
-          state: 'idle',
-          message: `MDB 동기화 완료: ${mdbRowCount.toLocaleString()}건`,
-          syncedAt,
-          rowCount: mdbRowCount,
-          elapsedMs,
-          error: '',
-        });
-        
-        return {
-          ok: true,
-          rowCount: mdbRowCount,
-          sourceRows: totalFetched,
-          total: totalTarget,
-          incremental: false,
-          elapsedMs,
-          syncedAt,
-          maxReceiveMemberId,
+      if (!config.filePath || !fs.existsSync(config.filePath)) throw new Error('선택한 MDB 파일을 찾을 수 없습니다.');
+      initialMtime = fs.statSync(config.filePath).mtimeMs;
+      const readRows = async (options, apply) => {
+        let processed = 0;
+        let maxId = 0;
+        let paymentCount = 0;
+        const readPayments = entries => {
+          checkActive();
+          if (!Array.isArray(entries)) throw new Error('MDB 납부 내역을 읽을 수 없습니다.');
+          memberRepository.stageMdbPayments(entries);
+          paymentCount += entries.length;
         };
+        const consume = (data, total) => {
+          checkActive();
+          const rows = normalizeRows(data);
+          processed += rows.length;
+          maxId = Math.max(maxId, getMaxReceiveMemberId(rows));
+          apply(rows, processed, total);
+        };
+        if (hasMdbReader()) {
+          const complete = await streamMdbRows(config, { ...options, since: options.since ? formatAccessDate(options.since) : '', pageSize: MDB_SYNC_PAGE_SIZE }, {
+            onChild: child => { activeMdbReader = child; },
+            onPage: event => consume(event.rows, Number(event.total)),
+            onPayments: options.since ? readPayments : undefined,
+          });
+          checkActive();
+          if (Number(complete.processed) !== processed || Number(complete.total) !== processed ||
+              (options.since && complete.paymentCount !== paymentCount)) {
+            throw new Error('MDB 조회 건수가 일치하지 않습니다. 다시 동기화해 주세요.');
+          }
+        } else {
+          const result = await readMdbRows(config, options);
+          checkActive();
+          if (!result.ok) throw new Error(getFailureMessage(result));
+          if (normalizeRows(result.rows).length !== Number(result.total)) {
+            throw new Error('MDB 조회 건수가 일치하지 않습니다. 다시 동기화해 주세요.');
+          }
+          consume(result.rows, Number(result.total));
+          if (options.since) readPayments(result.payments);
+        }
+        return { processed, maxId };
       };
 
-      if (!incremental) {
-        return await runFullSync();
+      if (manual) {
+        const syncId = require('node:crypto').randomUUID();
+        memberRepository.beginMdbFullSync(syncId);
+        let committed = false;
+        try {
+          let storageChecked = false;
+          let rowCount = 0;
+          const full = await readRows({}, (rows, processed, total) => {
+            if (!storageChecked && rows.length && total && memberRepository.getStorageInfo) {
+              const storage = memberRepository.getStorageInfo();
+              if (storage?.availableBytes != null) {
+                const bytesPerRow = Buffer.byteLength(JSON.stringify(rows), 'utf8') / rows.length;
+                const required = Math.ceil(bytesPerRow * total * 1.35 + storage.databaseBytes * 1.2 + 128 * 1024 * 1024);
+                if (storage.availableBytes < required) {
+                  throw new Error('MDB 동기화에 필요한 디스크 공간이 부족합니다. 약 ' + Math.ceil(required / 1024 / 1024).toLocaleString() + 'MB 이상 확보해 주세요.');
+                }
+              }
+              storageChecked = true;
+            }
+            rowCount = memberRepository.stageMdbRows(syncId, rows);
+            emitStatus({
+              state: 'syncing', message: '데이터 읽는 중... (' + processed.toLocaleString() + ' / ' + total.toLocaleString() + '건)',
+              rowCount: processed, error: '',
+            });
+          });
+          checkActive();
+          if (fs.statSync(config.filePath).mtimeMs !== initialMtime) {
+            throw new Error('조회 중 MDB가 변경되어 기존 명단을 유지했습니다. 다시 시도해 주세요.');
+          }
+          const elapsedMs = Date.now() - startedAt;
+          const syncedAt = new Date().toISOString();
+          const next = {
+            ...config, maxReceiveMemberId: full.maxId, lastUpdateScanAt: scanStartedAt,
+            lastFullSyncAt: syncedAt, lastSyncAt: syncedAt, lastRowCount: rowCount, lastElapsedMs: elapsedMs,
+          };
+          settingsStore.set('mdbPending', { id: syncId, config: next });
+          update?.beforeChange();
+          rowCount = memberRepository.commitMdbFullSync(syncId, { pendingConfig: syncId });
+          committed = true;
+          pendingConfig = syncId;
+          restorePending = Boolean(update?.pending());
+          let warning;
+          try { finishChanges(); update?.replaced(); } catch { warning = recoveryMessage; }
+          restartPolling(initialMtime);
+          emitStatus({
+            state: warning ? 'error' : 'idle', message: warning || 'MDB 동기화 완료: ' + rowCount.toLocaleString() + '건',
+            rowCount, syncedAt, elapsedMs, error: warning || '',
+          });
+          return { ok: true, warning, rowCount, sourceRows: full.processed, total: full.processed, incremental: false, elapsedMs, syncedAt, maxReceiveMemberId: full.maxId };
+        } finally {
+          if (!committed && !disposed) {
+            memberRepository.discardMdbFullSync(syncId);
+            if (settingsStore.get('mdbPending')?.id === syncId) {
+              try { settingsStore.delete('mdbPending'); } catch { /* DB 표식이 없으므로 재시작 시 무시 */ }
+            }
+          }
+        }
       }
 
       const watermark = getStoredMaxReceiveMemberId();
-      if (watermark <= 0 && !settingsStore.get('mdbSync.lastFullSyncAt')) {
-        return await runFullSync();
+      const since = getDateWithGrace(getUpdateScanCursor());
+      if (!since || (!watermark && !settingsStore.get('mdbSync.lastFullSyncAt'))) {
+        throw new Error('MDB 연결에 전체 동기화 기록이 없습니다. 전체 동기화를 먼저 실행해 주세요.');
       }
-
-      if (hasMdbReader()) {
-        const streamAndUpsert = async ({ since, afterReceiveMemberId = 0 }) => {
-          let sourceRows = 0;
-          let total = 0;
-          let rowCount = 0;
-          let maxReceiveMemberId = 0;
-          let syncedAt = new Date().toISOString();
-          const complete = await streamMdbRows(config, {
-            since: since ? formatAccessDate(since) : '',
-            afterReceiveMemberId,
-            pageSize: MDB_SYNC_PAGE_SIZE,
-          }, {
-            onChild: (child) => { activeMdbReader = child; },
-            onPage: async (event, child) => {
-              if (isStaleSync()) {
-                if (child && !child.killed) child.kill();
-                throw new Error('MDB 동기화가 취소되었습니다.');
-              }
-              const rows = normalizeRows(event.rows);
-              rowCount = memberRepository.upsertMdbRows(rows, { fullSync: false });
-              sourceRows += rows.length;
-              total = Number(event.total || total || 0);
-              maxReceiveMemberId = Math.max(maxReceiveMemberId, getMaxReceiveMemberId(rows));
-              syncedAt = event.syncedAt || syncedAt;
-            },
-          });
-          activeMdbReader = null;
-          return { rowCount, sourceRows, total, maxReceiveMemberId, syncedAt: complete.syncedAt || syncedAt };
-        };
-
-        try {
-          const newSync = await streamAndUpsert({ afterReceiveMemberId: watermark });
-          if (isStaleSync()) return cancelledResult();
-          // 마지막 페이지까지 성공한 경우에만 신규 워터마크를 전진시킨다.
-          if (newSync.maxReceiveMemberId > 0) {
-            settingsStore.set('mdbSync.maxReceiveMemberId', Math.max(watermark, newSync.maxReceiveMemberId));
-          }
-
-          let correctionSync = null;
-          if (shouldRunUpdateScan(config)) {
-            const since = getDateWithGrace(getUpdateScanCursor());
-            if (since) correctionSync = await streamAndUpsert({ since });
-          }
-          if (isStaleSync()) return cancelledResult();
-
-          const elapsedMs = Date.now() - startedAt;
-          const syncedAt = correctionSync?.syncedAt || newSync.syncedAt || new Date().toISOString();
-          if (correctionSync) settingsStore.set('mdbSync.lastUpdateScanAt', syncedAt);
-          const previousRowCount = Number(settingsStore.get('mdbSync.lastRowCount') || 0);
-          const rowCount =
-            (correctionSync && correctionSync.sourceRows > 0 ? correctionSync.rowCount : 0) ||
-            (newSync.sourceRows > 0 ? newSync.rowCount : 0) ||
-            previousRowCount;
-          rememberSyncMeta({ syncedAt, rowCount, elapsedMs });
-          const message = correctionSync
-            ? `MDB 신규 ${newSync.sourceRows.toLocaleString()}건 / 보정 ${correctionSync.sourceRows.toLocaleString()}건 반영 완료`
-            : newSync.sourceRows > 0
-              ? `MDB 신규 ${newSync.sourceRows.toLocaleString()}건 반영 완료`
-              : 'MDB 변경 없음';
-          emitStatus({ state: 'idle', message, syncedAt, rowCount, elapsedMs, error: '' });
-          return {
-            ok: true,
-            rowCount,
-            sourceRows: newSync.sourceRows + (correctionSync?.sourceRows || 0),
-            newRows: newSync.sourceRows,
-            correctionRows: correctionSync?.sourceRows || 0,
-            correctionTotal: correctionSync?.total || 0,
-            total: newSync.total + (correctionSync?.total || 0),
-            incremental: true,
-            updateScanRan: Boolean(correctionSync),
-            elapsedMs,
-            syncedAt,
-            maxReceiveMemberId: Math.max(watermark, newSync.maxReceiveMemberId),
-          };
-        } catch (error) {
-          activeMdbReader = null;
-          if (isStaleSync()) return cancelledResult();
-          throw error;
+      const scan = catchUpRequired || shouldRunUpdateScan(config);
+      let incoming, correction, paymentChanges;
+      memberRepository.beginMdbDelta();
+      try {
+        const stage = rows => memberRepository.stageMdbDelta(rows);
+        incoming = await readRows({ afterReceiveMemberId: watermark }, stage);
+        checkActive();
+        correction = scan ? await readRows({ since }, stage) : null;
+        checkActive();
+        if (fs.statSync(config.filePath).mtimeMs !== initialMtime) {
+          throw new Error('조회 중 MDB가 변경되어 기존 명단을 유지했습니다. 다음 감지 주기에 다시 시도합니다.');
         }
+        paymentChanges = memberRepository.commitMdbDelta(scan);
+        autoChanged = Boolean(incoming.processed || correction?.processed || paymentChanges);
+      } finally {
+        if (!disposed) memberRepository.discardMdbDelta();
       }
-
-      const newResult = await readMdbRows(config, { afterReceiveMemberId: watermark });
-      if (isStaleSync()) return cancelledResult();
-      if (!newResult.ok) {
-        const message = getFailureMessage(newResult);
-        emitStatus({ state: 'error', message, error: message });
-        return { ok: false, ...newResult, error: message };
-      }
-
-      const newRows = normalizeRows(newResult.rows);
-      let mdbRowCount = memberRepository.upsertMdbRows(newRows, { fullSync: false });
-      let correctionRows = [];
-      let correctionTotal = 0;
-      let updateScanRan = false;
-      let correctionSyncedAt = '';
-      rememberMaxReceiveMemberId(newRows);
-
-      if (shouldRunUpdateScan(config)) {
-        const since = getDateWithGrace(getUpdateScanCursor());
-        if (since) {
-          updateScanRan = true;
-          const correctionResult = await readMdbRows(config, { since });
-          if (isStaleSync()) return cancelledResult();
-          if (!correctionResult.ok) {
-            const message = getFailureMessage(correctionResult);
-            emitStatus({ state: 'error', message, error: message });
-            return { ok: false, ...correctionResult, error: message };
-          }
-          correctionRows = normalizeRows(correctionResult.rows);
-          correctionTotal = correctionResult.total || correctionRows.length;
-          mdbRowCount = memberRepository.upsertMdbRows(correctionRows, { fullSync: false });
-          correctionSyncedAt = correctionResult.syncedAt || new Date().toISOString();
-          settingsStore.set('mdbSync.lastUpdateScanAt', correctionSyncedAt);
-          rememberMaxReceiveMemberId(correctionRows);
-        }
-      }
-
       const elapsedMs = Date.now() - startedAt;
-      const syncedAt = correctionSyncedAt || newResult.syncedAt || new Date().toISOString();
-      rememberSyncMeta({ syncedAt, rowCount: mdbRowCount, elapsedMs });
-      const message = updateScanRan
-        ? `MDB 신규 ${newRows.length.toLocaleString()}건 / 보정 ${correctionRows.length.toLocaleString()}건 반영 완료`
-        : newRows.length > 0
-          ? `MDB 신규 ${newRows.length.toLocaleString()}건 반영 완료`
-          : 'MDB 변경 없음';
-      emitStatus({
-        state: 'idle',
-        message,
-        syncedAt,
-        rowCount: mdbRowCount,
-        elapsedMs,
-        error: '',
+      const syncedAt = new Date().toISOString();
+      const rowCount = memberRepository.count();
+      // 보정은 최근 수정된 일부 행만 조회한다. 보정에서 본 신규 ID로 커서를 건너뛰지 않는다.
+      const maxReceiveMemberId = Math.max(watermark, incoming.maxId);
+      settingsStore.set('mdbSync', {
+        ...settingsStore.get('mdbSync'), maxReceiveMemberId, lastSyncAt: syncedAt,
+        lastRowCount: rowCount, lastElapsedMs: elapsedMs,
+        ...(scan ? { lastUpdateScanAt: scanStartedAt } : {}),
       });
-      return {
-        ok: true,
-        rowCount: mdbRowCount,
-        sourceRows: newRows.length + correctionRows.length,
-        newRows: newRows.length,
-        correctionRows: correctionRows.length,
-        correctionTotal,
-        total: (newResult.total || newRows.length) + correctionTotal,
-        incremental: true,
-        updateScanRan,
-        elapsedMs,
-        syncedAt,
-        maxReceiveMemberId: getStoredMaxReceiveMemberId(),
-      };
+      lastObservedMtimeMs = initialMtime;
+      retry = null;
+      catchUpRequired = fs.statSync(config.filePath).mtimeMs !== initialMtime;
+      correctionDue = !scan;
+      const newRows = incoming.processed;
+      const correctionRows = (correction?.processed || 0) + paymentChanges;
+      const message = correctionDue || catchUpRequired
+        ? 'MDB 수정 보정이 끝날 때까지 문자 발송을 보류합니다.'
+        : 'MDB 신규 ' + newRows.toLocaleString() + '건 / 보정 ' + correctionRows.toLocaleString() + '건 반영 완료';
+      emitStatus({ state: 'idle', message, syncedAt, rowCount, elapsedMs, error: '', autoChanged, canSend: !catchUpRequired && !correctionDue });
+      return { ok: true, rowCount, sourceRows: newRows + correctionRows, newRows, correctionRows, incremental: true, updateScanRan: scan, maxReceiveMemberId, elapsedMs, syncedAt };
     } catch (error) {
-      let message = error.message || 'MDB 동기화에 실패했습니다.';
-      if (message.includes('Maximum call stack size')) {
-        message = '데이터 처리 중 메모리 초과 오류가 발생했습니다. 잠시 후 다시 시도해주세요.';
+      if (stale()) return { ok: false, cancelled: true, error: 'MDB 연동이 해제되었습니다.' };
+      if (!manual || (active.enabled && active.filePath === config.filePath)) catchUpRequired = true;
+      const message = error.message || 'MDB 동기화에 실패했습니다.';
+      if (!manual) {
+        // 일시적인 실패는 다음 주기에 한 번 더 확인한다. 같은 원본이 같은 오류를
+        // 반복하면 대용량 납부 집계를 매 감시 주기마다 다시 실행하지 않는다.
+        const failures = retry?.mtime === initialMtime && retry?.message === message ? retry.failures + 1 : 1;
+        const delay = failures === 1 ? 0 : Math.min(300000, 30000 * 2 ** (failures - 2));
+        retry = { mtime: initialMtime, message, failures, after: Date.now() + delay };
       }
-      emitStatus({ state: 'error', message, error: message });
+      emitStatus({ state: 'error', message, error: message, autoChanged });
       return { ok: false, error: message };
     } finally {
       isSyncing = false;
+      // 엑셀 교체나 초기화가 진행 중인 읽기를 무효화한 경우, 새 명단의 발송 상태를 다시 알린다.
+      if (!disposed && stale()) emitStatus({ state: lastStatus.state, canSend: canSend() });
     }
   };
 
   const scheduleAutoSync = () => {
-    if (debounceTimer) clearTimeout(debounceTimer);
+    if (debounceTimer || disposed || recoveryPending()) return;
     debounceTimer = setTimeout(() => {
-      syncNow({ reason: 'auto', incremental: true }).catch((error) => {
+      debounceTimer = null;
+      void syncNow().catch(error => {
+        catchUpRequired = true;
         emitStatus({ state: 'error', message: error.message, error: error.message });
       });
     }, SYNC_DEBOUNCE_MS);
   };
 
-  const restartPolling = () => {
-    if (syncTimer) {
-      clearInterval(syncTimer);
-      syncTimer = null;
-    }
+  const restartPolling = (verifiedMtime) => {
+    if (syncTimer) clearInterval(syncTimer);
+    if (debounceTimer) clearTimeout(debounceTimer);
+    syncTimer = debounceTimer = null;
+    correctionDue = false;
+    retry = null;
+    const config = getConfig();
+    lastObservedMtimeMs = verifiedMtime;
+    catchUpRequired = config.enabled && verifiedMtime === undefined;
+    if (update?.pending() || !config.enabled || !config.filePath) return;
 
-    const config = getConfig(true);
-    if (!config.enabled || !config.filePath) return;
-
-    try {
-      if (fs.existsSync(config.filePath)) {
-        lastObservedMtimeMs = fs.statSync(config.filePath).mtimeMs;
-      }
-    } catch {}
-
+    // 로그인 시 파일 수정 시각만 초기화하면 로그아웃 중 변경이 사라진다.
+    // 신규 ID와 기존 행 수정을 함께 확인하기 전까지는 문자를 보내지 않는다.
+    if (catchUpRequired) scheduleAutoSync();
     syncTimer = setInterval(() => {
-      const latestConfig = getConfig(true);
-      if (!latestConfig.enabled || !latestConfig.filePath || isSyncing) return;
+      if (disposed || isSyncing || recoveryPending()) return;
       try {
-        const stat = fs.statSync(latestConfig.filePath);
-        if (stat.mtimeMs !== lastObservedMtimeMs) {
-          lastObservedMtimeMs = stat.mtimeMs;
+        const current = fs.statSync(config.filePath).mtimeMs;
+        if (retry?.mtime === current && Date.now() < retry.after) return;
+        if (catchUpRequired || current !== lastObservedMtimeMs || (correctionDue && shouldRunUpdateScan(config))) {
           scheduleAutoSync();
         }
       } catch (error) {
-        emitStatus({ state: 'error', message: 'MDB 파일 감시 중 오류가 발생했습니다.', error: error.message });
+        catchUpRequired = true;
+        if (lastStatus.error !== error.message) {
+          emitStatus({ state: 'error', message: 'MDB 파일 감시 중 오류가 발생했습니다.', error: error.message });
+        }
       }
     }, normalizeSeconds(config.pollIntervalSeconds, DEFAULT_CONFIG.pollIntervalSeconds, 3) * 1000);
   };
 
+  // 업데이트 검사는 납부월과 일반 증분 커서를 건드리지 않고 전체 신청을 대조한다.
+  const readParticipants = async (config, stage) => {
+    if (!hasMdbReader()) {
+      const result = await readMdbRows(config, { checkParticipants: true });
+      if (!result.ok || !Array.isArray(result.rows)) throw new Error('MDB 조회 실패');
+      stage(result.rows);
+      return result.total;
+    }
+    const complete = await streamMdbRows(config, {}, {
+      checkParticipants: true,
+      onChild: child => { activeMdbReader = child; },
+      onPage: page => {
+        if (disposed || !page.ok) throw new Error('MDB 검사 중단');
+        stage(page.rows);
+      },
+    });
+    if (complete.total !== complete.processed) throw new Error('MDB 검사 건수 불일치');
+    return complete.total;
+  };
+
+  const checkUpdate = async () => {
+    if (!update?.pending() || isSyncing || disposed) return;
+    stopPolling();
+    isSyncing = true;
+    const generation = syncGeneration;
+    const current = () => !disposed && syncGeneration === generation;
+    const config = getConfig(true);
+    try {
+      const sameConnection = () => current() && getConfig().filePath === config.filePath;
+      const work = update.run(config, readParticipants, sameConnection, () => {
+        settingsStore.set('mdbSync', { ...settingsStore.get('mdbSync'), enabled: false });
+      });
+      emitStatus({ state: 'syncing', message: update.status().message, error: '', canSend: false });
+      await work;
+    } finally {
+      isSyncing = false;
+    }
+    if (!current()) return;
+    const result = update.status();
+    if (!update.pending()) restartPolling();
+    emitStatus({
+      state: update.pending() || recoveryPending() ? 'error' : 'idle',
+      message: recoveryPending() ? recoveryMessage : result.message,
+      error: recoveryPending() ? recoveryMessage : update.pending() ? result.message : '',
+      rowCount: memberRepository.count(), autoChanged: result.corrected > 0, canSend: canSend(),
+    });
+  };
+  ipcMain.handle('get-update-check', () => update?.status());
+  ipcMain.handle('retry-update-check', async () => {
+    await checkUpdate();
+    return update?.status();
+  });
   ipcMain.handle('select-mdb-file', async () => {
     const result = await dialog.showOpenDialog({
       title: 'MDB 파일 선택',
       properties: ['openFile'],
       filters: [{ name: 'Access Database', extensions: ['mdb', 'accdb'] }],
     });
-    if (result.canceled || !result.filePaths[0]) return null;
-    const config = saveConfig({ filePath: result.filePaths[0] });
-    return config;
+    if (disposed || result.canceled || !result.filePaths[0]) return null;
+    // 선택은 초안이다. 이전 연결과 커서는 새 파일의 전체 조회·저장에 성공해야 교체한다.
+    return toPlainConfig(makeConfig({ filePath: result.filePaths[0] }));
   });
 
   ipcMain.handle('get-mdb-config', () => getConfig(false));
+  ipcMain.handle('save-mdb-config', (_, patch = {}) => {
+    if (disposed || isSyncing || recoveryPending()) throw new Error('MDB 처리 중에는 설정을 바꿀 수 없습니다.');
+    const config = makeConfig(patch);
+    const old = getConfig();
+    if (!old.filePath || config.filePath !== old.filePath || config.keyword !== old.keyword) {
+      throw new Error('새 파일은 전체 동기화를 완료한 후에 연결됩니다.');
+    }
+    settingsStore.set('mdbSync', { ...settingsStore.get('mdbSync'), ...config });
+    restartPolling();
+    emitStatus({
+      state: 'idle', canSend: canSend(), error: '',
+      message: config.enabled ? 'MDB 변경 사항을 확인하고 있습니다.' : 'MDB 변경 자동 감지가 꺼졌습니다.',
+    });
+    return toPlainConfig(config);
+  });
 
-  ipcMain.handle('save-mdb-config', (_, config) => saveConfig(config || {}));
-
-  ipcMain.handle('test-mdb-connection', async (_, configPatch = {}) => {
-    const config = { ...getConfig(true), ...configPatch };
+  ipcMain.handle('test-mdb-connection', async (_, patch = {}) => {
+    const config = makeConfig(patch);
     if (!config.filePath) return { ok: false, error: 'MDB 파일을 먼저 선택해 주세요.' };
     return testConnection(config);
   });
+  ipcMain.handle('sync-mdb-now', (_, patch = {}) => syncNow(makeConfig(patch)));
+  ipcMain.handle('get-mdb-sync-status', () => ({ ...lastStatus, canSend: canSend() }));
 
-  ipcMain.handle('sync-mdb-now', async (_, configPatch = {}) => {
-    if (configPatch && Object.keys(configPatch).length > 0) saveConfig(configPatch);
-    return syncNow({ reason: 'manual' });
-  });
-
-  ipcMain.handle('get-mdb-sync-status', () => lastStatus);
-
-  ipcMain.handle('clear-mdb-data', async () => {
+  const disconnect = (commit, message, restoring = false) => {
+    if (update?.status().state === 'checking') return { ok: false, error: '업데이트 검사가 끝난 뒤 명단을 변경해 주세요.' };
+    // 삭제·엑셀 교체와 해제 표식을 같은 트랜잭션에서 저장한다. 이후 설정 저장이
+    // 실패해도 원본 MDB의 자동 감시를 재개하거나 성공한 교체를 실패로 알리지 않는다.
+    if (recoveryPending()) return { ok: false, error: recoveryMessage };
+    let result;
     try {
-      memberRepository.clearMdbMembers();
-      deactivateMdbSync();
-      emitStatus({ state: 'idle', message: '화면 데이터 초기화 완료', rowCount: 0, syncedAt: '', error: '' });
-      return { ok: true };
-    } catch (error) {
-      return { ok: false, error: error.message };
-    }
-  });
-
-  ipcMain.handle('activate-excel-source', async () => {
+      update?.beforeChange();
+      result = commit();
+    } catch (error) { return { ok: false, error: error.message }; }
+    disconnectPending = true;
+    restorePending = restoring || Boolean(update?.pending());
+    stopPolling();
+    catchUpRequired = correctionDue = false;
+    let warning;
     try {
-      deactivateMdbSync();
-      return { ok: true };
-    } catch (error) {
-      return { ok: false, error: error.message };
+      update?.replaced(restoring);
+      finishChanges();
+      if (update?.pending()) warning = update.status().message;
+    } catch { warning = recoveryMessage; }
+    const count = restoring ? result.count : 0;
+    emitStatus({ state: warning ? 'error' : 'idle', message: warning || message, rowCount: count, syncedAt: '', error: warning || '' });
+    return restoring ? { ok: true, warning, count } : { ok: true, warning };
+  };
+  ipcMain.handle('get-restore-preview', () => memberRepository.getRestorePreview());
+  ipcMain.handle('restore-previous-members', (_, token) => {
+    if (isSyncing) return { ok: false, error: 'MDB 동기화가 끝난 뒤 명단을 다시 확인해 주세요.' };
+    if (!restoreSafety || restoreSafety.isSending()) {
+      return { ok: false, error: '문자 발송이 끝난 뒤 명단을 다시 확인해 주세요.' };
     }
+    return disconnect(() => memberRepository.restorePreviousMembers(token, update?.verifyRestoreBackup), '직전 명단 복원 완료', true);
   });
+  ipcMain.handle('clear-mdb-data', () => disconnect(() => memberRepository.clearMdbMembers(), '화면 데이터 초기화 완료'));
+  ipcMain.handle('activate-excel-source', (_, members) => disconnect(() => memberRepository.replaceFromExcel(members), 'MDB 연동 해제됨'));
 
   ipcMain.handle('get-mdb-sync-logs', (_event, options) => {
     return memberRepository.getMdbSyncLogs(options);
   });
 
   ipcMain.handle('clear-mdb-sync-logs', () => {
+    update?.beforeChange();
     return memberRepository.clearMdbSyncLogs();
   });
 
-  app.on('before-quit', () => {
-    if (syncTimer) clearInterval(syncTimer);
-    if (debounceTimer) clearTimeout(debounceTimer);
-  });
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    app.removeListener('before-quit', dispose);
+    stopPolling();
+  };
 
-  restartPolling();
+  dispose.canSend = canSend;
+  dispose.restorePending = () => restorePending;
+  if (update?.pending()) void checkUpdate();
+  else restartPolling();
+  app.on('before-quit', dispose);
+  return dispose;
 };
