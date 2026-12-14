@@ -1,5 +1,31 @@
 import type { Member } from './member';
 
+export interface LabelLayer {
+  x: number; y: number; size: number; red: boolean; bold: boolean;
+}
+export interface LabelDesign {
+  classic?: boolean;
+  background?: {png:string; fit:'cover'|'contain'; opacity:number};
+  hall: LabelLayer; lamp: LabelLayer; name: LabelLayer; caption: LabelLayer;
+  text: string; line: number; mono: boolean;
+}
+
+export interface LabelConfig {
+  onlineKey:string;
+  captionKey:string; captionText:string; imageKey:string; imageName:string;
+  base: string; host: string; port: number; style: number;
+  name: string; lamp: string; hall: string; batch: number; timeout: number; mapping: number;
+}
+export interface LabelConnection {
+  deferred: string[];
+  config: LabelConfig; active: boolean; callback: string; ids: string[]; pending: string[];
+}
+export interface LabelStatus {
+  deferred: string[];
+  revision: number; active: boolean; tested: boolean; busy: boolean; states: Record<string,string>;
+  pending: string[]; message: string;
+}
+
 // 엑셀 숫자 서식은 화면과 명패에서만 사용한다. 문자의 기존 식별자는 원본 값을 유지한다.
 export function labelLamp(member: Member): string {
   const lamp = member['인등번호'];

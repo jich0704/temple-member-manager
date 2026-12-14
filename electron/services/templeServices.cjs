@@ -80,7 +80,7 @@ function mountTemple(ipc, cwd) {
     };
     stopMdb = setupMdbService(ipc, repository, settings, app, restoreSafety, update);
     const canSend = () => stopMdb.canSend();
-    stopLabels = setupLabelService(ipc, repository, canSend);
+    stopLabels = setupLabelService(ipc, repository, canSend, new Store({ name: 'labels', cwd }));
     const sms = setupSmsService(ipc, getSession, scopedApp, validateTargets, canSend);
     stopSms = setupAutoSmsService(ipc, store, getSession, scopedApp, sms.saveSmsHistory, repository,
       sms.getSendOutcome, sms.getFailedTargetsFromError, canSend, stopMdb.restorePending, update.pending);

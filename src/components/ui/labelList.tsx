@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useLabelStatus } from '../../hooks/useLabelStatus';
 import { ChevronLeft, ChevronRight, Info, PanelsTopLeft, RefreshCw, Search } from 'lucide-react';
 import type { LabelItem } from '../../types/label';
 import { LabelDialog } from './labelDialog';
@@ -17,6 +18,14 @@ const pageSize = 30;
 
 export function LabelList({ templeName, revision, onChanged, onClose }: Props) {
   const [query, setQuery] = useState('');
+  const delivery = useLabelStatus();
+  const [notice,setNotice] = useState('');
+  const [sending,setSending] = useState(false);
+  const [batch,setBatch] = useState<{tokens:string[]; retry:boolean}>();
+  const waiting = new Set(delivery?.deferred);
+  const pending = new Set([...(delivery?.pending ?? []), ...waiting]);
+  const status = (row:LabelItem) => waiting.has(row.deviceId ?? '') ? '복귀 대기' : delivery?.states[row.token] ??
+    (pending.has(row.deviceId ?? '') ? '결과 미확인' : '미전송');
   const [hall, setHall] = useState('');
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<LabelItem | null>(null);
@@ -51,6 +60,20 @@ export function LabelList({ templeName, revision, onChanged, onClose }: Props) {
   const current = Math.min(page, pages);
   const first = (current - 1) * pageSize;
   const reload = () => setRefresh(n => n + 1);
+  const ready = filtered.filter(row=>!row.issue && !row.changed && row.deviceId && !pending.has(row.deviceId));
+  const failed = ready.filter(row=>status(row)==='전송 실패');
+  const disabled = sending || loading || delivery?.busy || !delivery?.active;
+  async function transmit() {
+    if (disabled || !batch) return;
+    setSending(true);
+    setNotice('');
+    setBatch(undefined);
+    try {
+      const {sent,remaining,queued} = await window.api.sendLabels(batch.tokens);
+      setNotice('전송 요청 '+sent+'건 · 미진행 '+remaining+'건'+(queued?' · 복귀 대기 등록 '+queued+'건':''));
+    } catch (e) { setNotice(e instanceof Error ? e.message : '전송 중단'); }
+    finally { setSending(false); }
+  }
 
   return (
     <>
@@ -58,9 +81,19 @@ export function LabelList({ templeName, revision, onChanged, onClose }: Props) {
         description={`${templeName || '현재 사찰'} / 이 PC에 저장된 명패 ${rows?.length.toLocaleString() ?? '—'}건`}
         onClose={onClose}
         footer={<>
-          <p className="flex items-center gap-2 text-slate-600"><Info className="size-4 shrink-0" />
-            설정 완료는 라벨 ID가 저장된 상태입니다. 현재 장비 전송은 지원하지 않습니다.
+          <p className="flex max-w-full items-center gap-2 break-all text-slate-600"><Info className="size-4 shrink-0" />
+            {delivery?.message || notice || (!delivery?.active ? '전자라벨 연동 꺼짐' :
+              delivery.tested ? '현재 로그인 기준 전송 상태' : '개별 전송 성공 후 일괄 전송 가능')}
           </p>
+          {delivery?.busy ? <Button variant="outline" onClick={()=>window.api.stopLabelQueue().then(()=>setNotice('남은 전송 중지 요청')).catch(()=>setNotice('중지 요청 실패'))}>남은 전송 중지</Button> :
+            delivery?.active && <div className="ml-auto flex flex-wrap gap-2">
+              <Button variant="outline" disabled={disabled || !failed.length || failed.length>1000 || (!delivery.tested && failed.length>1)}
+                onClick={()=>setBatch({tokens:failed.map(r=>r.token),retry:true})}>실패 재전송 ({failed.length})</Button>
+              <Button disabled={disabled || !delivery.tested || !ready.length || ready.length>1000}
+                onClick={()=>setBatch({tokens:ready.map(r=>r.token),retry:false})}>
+                {ready.length>1000 ? '1,000건 이하로 필터링 필요' : '일괄 전송 ('+ready.length+')'}
+              </Button>
+            </div>}
           <Button variant="outline" onClick={onClose}>닫기</Button>
         </>}>
         <div className="flex flex-wrap items-center gap-3 border-b border-slate-200 px-6 py-4">
@@ -105,7 +138,7 @@ export function LabelList({ templeName, revision, onChanged, onClose }: Props) {
                     <td className="p-3 font-mono">{row.deviceId}</td>
                     <td className="p-3">
                       <span className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[13px] font-medium ${row.issue || row.changed ? 'bg-amber-50 text-amber-800' : 'bg-slate-100 text-slate-600'}`}>
-                        <span className="size-1.5 rounded-full bg-current" />{row.issue || row.changed ? '보류' : '미전송'}
+                        <span className="size-1.5 rounded-full bg-current" />{row.issue || row.changed ? '보류' : status(row)}
                       </span>
                     </td>
                     <td className="p-3"><LabelButton item={row} onOpen={setSelected} /></td>
@@ -126,6 +159,14 @@ export function LabelList({ templeName, revision, onChanged, onClose }: Props) {
           </div>
         )}
       </LabelDialog>
+      {batch && <LabelDialog title={batch.retry?'실패 명패 재전송':'명패 일괄 전송'}
+        description={(hall || '전체 법당')+' / '+(query || '전체 검색 결과')+' · 모든 페이지'}
+        onClose={()=>setBatch(undefined)}
+        footer={<><Button variant="outline" onClick={()=>setBatch(undefined)}>취소</Button>
+          <Button disabled={disabled} onClick={transmit}>{batch.tokens.length}건 전송</Button></>}>
+        <p className="p-6">검색 결과 {filtered.length}건 중 {batch.tokens.length}건의 명패 화면을 변경합니다.
+          {!batch.retry && ' 전송 완료된 명패도 포함됩니다.'} 보류 및 결과 미확인 장비는 제외됩니다.</p>
+      </LabelDialog>}
       {selected && (
         <LabelEditor initial={selected} templeName={templeName} onClose={() => setSelected(null)} onChanged={() => { reload(); onChanged(); }} />
       )}

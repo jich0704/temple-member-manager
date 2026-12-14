@@ -1,5 +1,5 @@
 import type { Member, SendSMSPayload, SendSMSResponse, Settings, SmsHistoryItem } from './types/member';
-import type { LabelItem } from './types/label';
+import type { LabelItem, LabelConfig, LabelConnection, LabelStatus } from './types/label';
 
 export {};
 
@@ -77,6 +77,17 @@ export interface MdbSyncResult {
 declare global {
   interface Window {
     api: {
+      labelConfig: () => Promise<LabelConnection>;
+      getLabelDesign: () => Promise<import('./types/label').LabelDesign | null>;
+      saveLabelDesign: (design: import('./types/label').LabelDesign, template: LabelConfig) => Promise<void>;
+      validateLabelTemplate: (template: LabelConfig) => Promise<string>;
+      configureLabels: (value: LabelConfig | null) => Promise<LabelConnection>;
+      probeLabels: (value: LabelConfig) => Promise<string[]>;
+      sendLabels: (tokens: string[]) => Promise<{sent:number; remaining:number; queued?:number}>;
+      cancelLabelRecovery: () => Promise<LabelConnection>;
+      labelStatus: (revision: number) => Promise<LabelStatus | null>;
+      resetLabelReceiver: () => Promise<LabelConnection>;
+      stopLabelQueue: () => Promise<void>;
       sessionId: () => string | undefined;
       openTemple: (account: { uid: string; templeId?: string; token?: string; local?: boolean }) => Promise<boolean>;
       closeTemple: () => Promise<void>;

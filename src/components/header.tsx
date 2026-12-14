@@ -1,3 +1,6 @@
+import { Settings2, Palette } from 'lucide-react';
+import { LabelDesigner } from './ui/labelDesigner';
+import { LabelSettings } from './ui/labelSettings';
 import { CalendarClock, Check, Clock, Database, FileDown, FileUp, History, LogOut, PanelsTopLeft, ShieldCheck, User, X } from 'lucide-react';
 import { useEffect, useRef, useState, type ChangeEvent, type CSSProperties } from 'react';
 import type { Settings, Member } from '../types/member';
@@ -48,6 +51,8 @@ const fontSizeOptions = [
 
 const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onOpenSmsHistory, onOpenLabels, solapiBalance, onMdbSynced, updateCheck, onRestored, onUploadExcel, onExportExcel, locations = [], account, onLogout }: Props) => {
   const [isColorModalOpen, setIsColorModalOpen] = useState(false);
+  const [labelSettings, setLabelSettings] = useState(false);
+  const [designOpen, setDesignOpen] = useState(false);
   const [isFontModalOpen, setIsFontModalOpen] = useState(false);
   const [isAutoSmsModalOpen, setIsAutoSmsModalOpen] = useState(false);
   const [isMdbModalOpen, setIsMdbModalOpen] = useState(false);
@@ -366,11 +371,21 @@ const Header = ({ settings, onUpdateSettings, hasMembers, onOpenSolapiSetup, onO
               <PanelsTopLeft className="w-3.5 h-3.5 group-hover:scale-110 transition-transform" />
               <span>전체 명패 목록</span>
             </button>
+            <button type="button" title="명패 디자인" aria-label="명패 디자인"
+              className="rounded-md p-1.5 text-blue-700 hover:bg-blue-100" onClick={() => setDesignOpen(true)}>
+              <Palette className="size-4" />
+            </button>
+            <button type="button" title="전자라벨 연동 설정" aria-label="전자라벨 연동 설정"
+              className="rounded-md p-1.5 text-blue-700 hover:bg-blue-100" onClick={() => setLabelSettings(true)}>
+              <Settings2 className="size-4" />
+            </button>
           </div>
         </div>
 
       </div>
 
+      {labelSettings && <LabelSettings onClose={() => setLabelSettings(false)} />}
+      {designOpen && <LabelDesigner onClose={() => setDesignOpen(false)} />}
       {isColorModalOpen && (
         <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-in fade-in duration-200">
           <div className="bg-white rounded-2xl shadow-xl w-full max-w-md overflow-hidden animate-in zoom-in-95 duration-200">

@@ -1,6 +1,8 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { useLabelStatus } from '../../hooks/useLabelStatus';
 import { CheckCircle2, CircleAlert, Info, LayoutTemplate, Link2, Send, Unlink } from 'lucide-react';
-import type { LabelItem } from '../../types/label';
+import type { LabelItem, LabelDesign } from '../../types/label';
+import { LabelFace, ClassicLabel } from './labelFace';
 import { Button } from './button';
 import { LabelDialog } from './labelDialog';
 
@@ -14,20 +16,26 @@ interface Props {
 }
 
 function Preview({ item }: { item: LabelItem }) {
+  const [design,setDesign] = useState<LabelDesign | null>(null);
+  const [warning,warn] = useState('');
+  useEffect(()=>{
+    let closed = false;
+    window.api.getLabelDesign().then(value=>{if(!closed) setDesign(value);}).catch(()=>{});
+    return ()=>{closed=true;};
+  },[]);
   return (
     <section className="min-w-0">
       <div className="mb-3 flex items-center justify-between">
         <h3 className="text-base font-bold text-slate-900">명패 미리보기</h3>
-        <span className="text-xs text-slate-500">표시 예시</span>
+        {design && <span className="text-xs text-slate-500">저장한 시안 · 장비는 ESLS 양식 적용</span>}
       </div>
+      {!design || (design.classic && !design.background && !design.text && !design.mono) ? <ClassicLabel item={item}/> :
       <div className="rounded-xl border border-slate-200 bg-slate-100 p-4">
         <div className="mx-auto max-w-[334px] rounded-[14px] border border-stone-400 bg-gradient-to-b from-white to-stone-200 p-3 shadow-lg">
-          <div className="flex min-h-32 flex-col items-center justify-center gap-2 break-all rounded-md border border-stone-700 bg-[#f2f2e9] px-5 py-4 text-center shadow-inner">
-            <span className="w-full border-b-2 border-stone-800 pb-2 text-lg font-bold text-red-700">{item.hall} <span className="mx-2">/</span> {item.lamp}</span>
-            <strong className="pl-[0.22em] text-3xl tracking-[0.22em] text-stone-950">{item.name}</strong>
-          </div>
+          <LabelFace design={design} item={item} onWarning={warn}/>
         </div>
-      </div>
+      </div>}
+      {warning && <p className="mt-2 text-amber-800">{warning}</p>}
       <p className="mt-2 flex items-center gap-1.5 text-sm text-slate-500">
         <LayoutTemplate className="size-4 shrink-0" />법당명 · 인등번호 · 동참자
       </p>
@@ -74,10 +82,29 @@ export function LabelEditor({ initial, templeName, onChanged, onClose }: Props) 
   const [checked, setChecked] = useState(false);
   const [saved, setSaved] = useState(false);
   const [busy, setBusy] = useState(false);
+  const delivery = useLabelStatus();
+  const queued = delivery?.deferred.includes(item.deviceId ?? '');
+  const pending = queued || delivery?.pending.includes(item.deviceId ?? '');
+  const status = queued ? '복귀 대기' : delivery?.states[item.token] ?? (pending ? '결과 미확인' : '미전송');
+  async function transmit() {
+    if (!delivery?.active || delivery.busy || busy || pending || item.changed || item.issue) return;
+    setBusy(true);
+    setError('');
+    try { await window.api.sendLabels([item.token]); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : '명패 전송 오류'); }
+    finally { setBusy(false); }
+  }
   const [error, setError] = useState('');
   const submitting = useRef(false);
   const [session] = useState(() => window.api.sessionId());
   const editing = mode === 'edit';
+  const [ids,setIds] = useState<string[]>([]);
+  useEffect(()=>{
+    if (!editing || !delivery?.active) return;
+    let cancelled = false;
+    window.api.labelConfig().then(info=>{ if(!cancelled) setIds(info.ids); }).catch(()=>setIds([]));
+    return ()=>{cancelled=true;};
+  },[editing,delivery?.active]);
   const unlinking = mode === 'unlink';
   const deviceId = input.trim();
   const invalidId = deviceId.length > 128 || /[\s\p{Cc}\p{Cf}]/u.test(deviceId);
@@ -146,7 +173,7 @@ export function LabelEditor({ initial, templeName, onChanged, onClose }: Props) 
               <Link2 />{busy ? '저장 중…' : '연결 저장'}
             </Button>
           ) : !item.issue && (
-            <Button disabled><Send />명패 전송</Button>
+            <Button disabled={!delivery?.active || delivery.busy || busy || pending || item.changed} onClick={transmit}><Send />명패 전송</Button>
           )}
         </div>
       </>}>
@@ -164,15 +191,16 @@ export function LabelEditor({ initial, templeName, onChanged, onClose }: Props) 
                   <label className="text-base font-bold text-slate-900" htmlFor={editing ? 'label-device-id' : undefined}>
                     {editing ? '라벨 ID' : '연결된 라벨 ID'}
                   </label>
-                  {editing ? <span className="text-slate-500">직접 입력</span> :
+                  {editing ? <span className="text-slate-500">{delivery?.active && ids.length ? '등록 장비 '+ids.length+'대' : '직접 입력'}</span> :
                     <span className="flex items-center gap-1 text-emerald-700"><CheckCircle2 className="size-4" />설정 완료</span>}
                 </div>
                 {editing ? (
                   <>
                     {item.deviceId && <p className="mb-2 break-all text-slate-600">현재 ID {item.deviceId}</p>}
-                    <input id="label-device-id" className="h-12 w-full rounded-lg border border-blue-200 bg-blue-50/30 px-3 font-mono text-base font-semibold outline-blue-600"
+                    <input id="label-device-id" list="label-devices" className="h-12 w-full rounded-lg border border-blue-200 bg-blue-50/30 px-3 font-mono text-base font-semibold outline-blue-600"
                       placeholder="라벨에 적힌 ID 입력" autoComplete="off" spellCheck={false} aria-invalid={invalidId} disabled={busy}
                       value={input} onChange={e => { setInput(e.target.value); setChecked(false); setError(''); }} />
+                    {delivery?.active && <datalist id="label-devices">{ids.map(id=><option value={id} key={id}/>)}</datalist>}
                     <p className={`mt-2 text-[13px] ${invalidId ? 'text-red-700' : 'text-slate-500'}`}>
                       {invalidId ? 'ID는 공백 없이 128자 이내로 입력해 주세요.' : '앞자리 0과 구분 기호를 그대로 입력해 주세요.'}
                     </p>
@@ -186,7 +214,7 @@ export function LabelEditor({ initial, templeName, onChanged, onClose }: Props) 
                   </div>
                 )}
                 <dl className="mt-3 divide-y divide-slate-100">
-                  {[['법당명 · 인등번호', item.hall + ' / ' + item.lamp], ['동참자', item.name], ...(!editing ? [['전송 상태', item.changed ? '보류' : '미전송']] : [])]
+                  {[['법당명 · 인등번호', item.hall + ' / ' + item.lamp], ['동참자', item.name], ...(!editing ? [['전송 상태', item.changed ? '보류' : status]] : [])]
                     .map(([key, value]) => <div key={key} className="flex justify-between gap-2 py-2.5">
                       <dt className="shrink-0 text-slate-500">{key}</dt>
                       <dd className="break-all text-right font-semibold">{value}</dd>
@@ -209,11 +237,11 @@ export function LabelEditor({ initial, templeName, onChanged, onClose }: Props) 
             )}
             <div role="status" className={`mt-5 flex gap-3 rounded-xl border p-4 ${saved ? 'border-emerald-200 bg-emerald-50 text-emerald-900' : 'border-blue-200 bg-blue-50 text-blue-900'}`}>
               {saved ? <CheckCircle2 className="size-5 shrink-0" /> : <Info className="size-5 shrink-0" />}
-              <div>
+              {delivery?.active ? <div>{editing ? '저장 후 별도로 전송해 주세요.' : '전자라벨 연동 중 · '+status}</div> : <div>
                 <p className="mb-1 font-bold">{saved ? '라벨 연결을 저장했습니다.' : editing ? '신청자가 바뀌어도 이 자리의 라벨 연결은 유지됩니다.' : '장비 미연동'}</p>
                 <p>{editing ? '법당과 인등번호를 기준으로 저장합니다. 저장해도 실제 명패 화면은 바뀌지 않습니다.' :
                   '아직 장비 서버와 연결되지 않아 실제 명패에 전송할 수 없습니다.'}</p>
-              </div>
+              </div>}
             </div>
           </>
         )}

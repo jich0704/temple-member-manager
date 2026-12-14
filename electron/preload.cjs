@@ -11,6 +11,17 @@ async function invoke(channel, ...args) {
 }
 
 contextBridge.exposeInMainWorld('api', {
+  labelConfig: () => invoke('label-config'),
+  getLabelDesign: () => invoke('label-design'),
+  saveLabelDesign: (design,template) => invoke('save-label-design',design,template),
+  validateLabelTemplate: template => invoke('validate-label-template',template),
+  probeLabels: config => invoke('probe-labels', config),
+  configureLabels: config => invoke('configure-labels', config),
+  sendLabels: tokens => invoke('send-labels', tokens),
+  labelStatus: revision => invoke('label-status', revision),
+  resetLabelReceiver: () => invoke('reset-label-receiver'),
+  stopLabelQueue: () => invoke('stop-label-queue'),
+  cancelLabelRecovery: () => invoke('cancel-label-recovery'),
   sessionId: () => lease,
   openTemple: async (account) => {
     const id = crypto.randomUUID();

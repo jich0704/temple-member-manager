@@ -59,7 +59,7 @@ function buildSeatIndex(db) {
   `).run(spaces);
 }
 
-module.exports = function setupLabelService(ipc, repository, canSend) {
+module.exports = function setupLabelService(ipc, repository, canSend, store) {
   const secret = randomBytes(32);
   // 같은 로그인에서 연결 후 해제해도 그 전에 열어둔 빈 자리의 요청은 거부한다.
   const unlinked = new Map();
@@ -163,6 +163,11 @@ module.exports = function setupLabelService(ipc, repository, canSend) {
     }
 
     return {
+      verified(token) {
+        const item = validate(token);
+        if (item.issue || item.changed || !item.deviceId) throw Error(stale);
+        return item;
+      },
       page(ids) {
         const result = [];
         for (const id of ids) {
@@ -178,6 +183,7 @@ module.exports = function setupLabelService(ipc, repository, canSend) {
       },
       save(token, deviceId) {
         const item = validate(token);
+        delivery?.checkBinding(item.deviceId, deviceId);
         if (item.issue) throw new Error(item.issue);
         if (!hasTable) db.exec(createBindings);
         const existing = db.prepare('SELECT hall, lamp FROM label_bindings WHERE device_id=?').get(deviceId);
@@ -196,6 +202,7 @@ module.exports = function setupLabelService(ipc, repository, canSend) {
       },
       unlink(token) {
         const item = validate(token);
+        delivery?.checkBinding(item.deviceId);
         if (!item.deviceId) throw new Error(stale);
         db.prepare('DELETE FROM label_bindings WHERE hall=? AND lamp=?').run(item.hall, item.lamp);
         unlinked.set(JSON.stringify([item.hall, item.lamp]), randomUUID());
@@ -204,6 +211,9 @@ module.exports = function setupLabelService(ipc, repository, canSend) {
     };
   }
 
+  const delivery = store && require('./labelDelivery.cjs')(ipc, store,
+    tokens => run(true, q => tokens.map(token => q.verified(token))),
+    undefined, () => run(true, q => q.list(), {list:true}));
   ipc.handle('get-labels-page-state', (_, ids) => {
     if (!Array.isArray(ids) || ids.length > 1000 || !ids.every(id => Number.isSafeInteger(id) && id > 0)) {
       throw new Error('명패를 조회할 신청자 목록을 확인해 주세요.');
@@ -222,6 +232,7 @@ module.exports = function setupLabelService(ipc, repository, canSend) {
 
   return () => {
     disposed = true;
+    delivery?.close();
     db?.close();
   };
 };

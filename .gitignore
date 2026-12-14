@@ -10,6 +10,9 @@ lerna-debug.log*
 node_modules/
 /dist
 /release
+/simulator/
+/output/
+/tmp/
 dist-ssr
 .env
 *.local
