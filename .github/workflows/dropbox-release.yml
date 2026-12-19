@@ -100,7 +100,7 @@ jobs:
         run: npm ci
 
       - name: 배포·회원·발송 회귀 검사
-        run: node --test tests/firebaseSetup.test.cjs tests/releaseSites.test.cjs tests/sms.test.cjs tests/mdbSession.test.cjs tests/labelDelivery.test.cjs tests/memberData.test.cjs tests/labels.test.cjs
+        run: node --test tests/updateManifest.test.cjs tests/firebaseSetup.test.cjs tests/releaseSites.test.cjs tests/sms.test.cjs tests/mdbSession.test.cjs tests/labelDelivery.test.cjs tests/memberData.test.cjs tests/labels.test.cjs
 
       - name: Windows 빌드 · Dropbox 업로드 · 검증
         env:

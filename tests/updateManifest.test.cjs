@@ -77,3 +77,30 @@ test('valid, initial and legacy manifest objects are preserved and normal writes
   await uploadSmallFile('test', file, JSON.stringify(objects[2]));
   assert.equal(JSON.parse(requests.at(-1).headers['Dropbox-API-Arg']).mode, 'overwrite');
 });
+
+test('a dropped connection after packaging re-reads the same manifest and preserves both platforms', async t => {
+  const { downloadSmallJson } = await api;
+  const expected = { projectId:'test-project', win:{version:'1.0.7'}, mac:{version:'1.0.7'} };
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.match(url, /\/files\/download$/);
+    assert.equal(JSON.parse(init.headers['Dropbox-API-Arg']).path, file);
+    assert.equal(init.headers.Connection, 'close');
+    if (++calls === 1) throw new TypeError('fetch failed');
+    return Response.json(expected);
+  });
+  assert.deepEqual(await downloadSmallJson('test', file), expected);
+  assert.equal(calls, 2);
+});
+
+test('repeated connection loss stops publication without creating an empty manifest', async t => {
+  const { downloadSmallJson } = await api;
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async url => {
+    assert.match(url, /\/files\/download$/);
+    calls++;
+    throw new TypeError('fetch failed');
+  });
+  await assert.rejects(downloadSmallJson('test', file), /fetch failed/);
+  assert.equal(calls, 3);
+});

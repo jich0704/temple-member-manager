@@ -288,13 +288,26 @@ export async function pruneOldReleases(accessToken, folderPath, options = {}) {
 }
 
 export async function downloadSmallJson(accessToken, dropboxPath) {
-  const res = await fetch('https://content.dropboxapi.com/2/files/download', {
+  // This endpoint only reads metadata. Never replay an upload or treat a lost connection as {}.
+  const read = () => fetch('https://content.dropboxapi.com/2/files/download', {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${accessToken}`,
+      Authorization: 'Bearer ' + accessToken,
       'Dropbox-API-Arg': dropboxApiArg({ path: dropboxPath }),
+      Connection: 'close',
     },
   });
+  let res;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      res = await read();
+      break;
+    } catch (error) {
+      if (!(error instanceof TypeError) || attempt >= 2) throw error;
+      console.warn('Dropbox 업데이트 정보 연결 재시도', attempt + 1, error.cause?.code || '');
+      await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
+    }
+  }
   if (res.status !== 200) {
     throw new Error(`기존 업데이트 정보를 읽지 못했습니다 (HTTP ${res.status}). 덮어쓰기를 중단합니다.`);
   }

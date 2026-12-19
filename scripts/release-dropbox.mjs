@@ -1,5 +1,5 @@
 import { checkDestination, originalProject } from './release-sites.mjs';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline/promises';
@@ -28,20 +28,19 @@ function readPackageJson() {
   return JSON.parse(readFileSync(path.resolve('package.json'), 'utf8'));
 }
 
+// Keep the event loop free to retire idle Dropbox sockets during the packaging step.
 function runNpm(args, extraEnv = {}) {
   const isWin = process.platform === 'win32';
-  const result = isWin
-    ? spawnSync('cmd.exe', ['/d', '/s', '/c', 'npm.cmd', ...args], {
-        stdio: 'inherit',
-        env: { ...process.env, ...extraEnv },
-      })
-    : spawnSync('npm', args, {
-        stdio: 'inherit',
-        env: { ...process.env, ...extraEnv },
-      });
-  if (result.status !== 0) {
-    throw new Error(`명령 실행 실패: npm ${args.join(' ')} (exit ${result.status})`);
-  }
+  return new Promise((resolve, reject) => {
+    const child = spawn(isWin ? 'cmd.exe' : 'npm',
+      isWin ? ['/d', '/s', '/c', 'npm.cmd', ...args] : args,
+      { stdio: 'inherit', env: { ...process.env, ...extraEnv } });
+    child.once('error', reject);
+    child.once('close', code => {
+      if (code === 0) resolve();
+      else reject(new Error('명령 실행 실패: npm ' + args.join(' ') + ' (exit ' + code + ')'));
+    });
+  });
 }
 
 function parseFlags(argv) {
@@ -181,7 +180,7 @@ async function main() {
   // 2. 버전 올리기 (옵션)
   if (bump) {
     console.log(`[2/7] 버전 올리는 중 (${bump})...`);
-    runNpm(['version', bump, '--no-git-tag-version']);
+    await runNpm(['version', bump, '--no-git-tag-version']);
   } else {
     console.log('[2/7] 현재 package.json 버전 그대로 사용합니다.');
   }
@@ -195,7 +194,7 @@ async function main() {
   if (!skipBuild) {
     const buildScript = platform === 'mac' ? 'dist:dropbox:mac' : 'dist:dropbox:win';
     console.log(`[3/7] ${platformLabel} v${version} 설치 파일 빌드 중 (npm run ${buildScript})...`);
-    runNpm(['run', buildScript], {
+    await runNpm(['run', buildScript], {
       DROPBOX_UPDATE_MANIFEST_URL: manifestUrl,
     });
   } else {
@@ -370,6 +369,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error('\n[배포 실패]', err?.message || err);
+  console.error('\n[배포 실패]', err?.message || err, err?.cause?.code || '');
   process.exitCode = 1;
 });
