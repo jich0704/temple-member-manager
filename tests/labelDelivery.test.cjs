@@ -27,7 +27,7 @@ function fixture(t) {
   }
   restart();
   t.after(()=>session.close());
-  return {ipc,transport,restart,rows,recover:()=>session.recover(), count:()=>calls,send:ipc['send-labels'],states:()=>ipc['label-status'](0)};
+  return {ipc,transport,restart,rows,observe:(key,token)=>session.observe(key,token),recover:()=>session.recover(), count:()=>calls,send:ipc['send-labels'],states:()=>ipc['label-status'](0)};
 }
 
 test('ESLS: reconnect after restart only dispatches unchanged queued devices once',async t=>{
@@ -178,4 +178,17 @@ test('ESLS: transport failure or operator cancellation stops subsequent batches'
   assert.deepEqual(await f.send(['3','4']),{sent:1,remaining:1});
   assert.equal(f.states().states['3'],'전송 완료');
   assert.equal(f.states().states['4'],undefined);
+});
+
+test('ESLS: a refreshed edit token keeps delivery status only for the same binding',async t=>{
+  const f=fixture(t);
+  f.rows[0].statusKey='binding';
+  await f.ipc['configure-labels'](config);
+  await f.send(['0']);
+  assert.equal(f.states().states['0'],'전송 완료');
+  f.observe('other','unrelated');
+  assert.equal(f.states().states.unrelated,undefined);
+  f.observe('binding','refreshed');
+  assert.equal(f.states().states.refreshed,'전송 완료');
+  assert.equal(f.states().states['0'],undefined);
 });

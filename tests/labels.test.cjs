@@ -264,3 +264,17 @@ test('labels: incremental MDB reassignment invalidates an open editor and never 
   assert.equal(next.name, second.동참자);
   assert.equal(f.list().length, 1);
 });
+
+test('label result identity survives unrelated edits while the original editor is rejected', t=>{
+  const f=fixture(t);
+  f.repo.replaceFromExcel([first]);
+  const saved=f.save(f.page()[0]);
+  assert.ok(saved.statusKey);
+  f.repo.addMembers([second],'append');
+  const current=f.list()[0];
+  assert.equal(saved.statusKey,current.statusKey);
+  assert.notEqual(saved.token,current.token);
+  assert.throws(()=>f.unlink(saved));
+  const rebound=f.save(current,'00.00.10.04');
+  assert.notEqual(rebound.statusKey,current.statusKey);
+});

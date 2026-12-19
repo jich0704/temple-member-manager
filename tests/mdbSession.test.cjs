@@ -363,3 +363,64 @@ test('clear reports committed deletion and keeps the old watcher disabled when s
   assert.equal(s.settings.mdbSync.filePath, '');
   assert.equal(s.dispose.canSend(), true);
 });
+
+test('same file and filter keep the schedule, switching filter or file pauses it only on commit',async t=>{
+  const s=fixture(t,false);
+  const sync=opts=>s.handlers['sync-mdb-now'](null,{enabled:false,...opts});
+  s.autoSms=true;
+  assert.equal((await sync({filePath:'old.mdb',keyword:''})).ok,true);
+  assert.equal(s.autoSms,true);
+  s.incomplete=true;
+  assert.equal((await sync({filePath:'new.mdb'})).ok,false);
+  assert.equal(s.autoSms,true);
+  assert.equal(s.settings.mdbSync.filePath,'old.mdb');
+  s.incomplete=false;
+  assert.equal((await sync({filePath:'old.mdb',keyword:'second'})).ok,true);
+  assert.equal(s.autoSms,false);
+  s.autoSms=true;
+  assert.equal((await sync({filePath:'old.mdb',keyword:'second'})).ok,true);
+  assert.equal(s.autoSms,true);
+  assert.equal((await sync({filePath:'new.mdb',keyword:'second'})).ok,true);
+  assert.equal(s.autoSms,false);
+});
+
+test('manual operations cannot change the roster during a send or a send starting mid-read',async t=>{
+  const s=fixture(t,false);
+  const before=s.db.loadAll();
+  s.autoSms=true;
+  const sync=()=>s.handlers['sync-mdb-now'](null,{filePath:'new.mdb',enabled:false});
+  const reading=sync();
+  s.sending=true;
+  for (const op of [reading,sync(),s.handlers['activate-excel-source'](null,[{name:'unsafe'}]),s.handlers['clear-mdb-data']()]){
+    assert.equal((await op).ok,false);
+  }
+  assert.deepEqual(s.db.loadAll(),before);
+  assert.equal(s.autoSms,true);
+});
+
+for(const op of ['sync-mdb-now','activate-excel-source']){
+  test(op+' resumes failed schedule cleanup on next login without reapplying roster',async t=>{
+    const s=fixture(t,false);
+    s.autoSms=true;
+    s.block='autoSms';
+    const result=await s.handlers[op](null,op==='sync-mdb-now'?{filePath:'second.mdb',enabled:false}:[{name:'new'}]);
+    assert.ok(result.ok && result.warning);
+    assert.equal(s.dispose.canSend(),false);
+    const after=s.db.loadAll();
+    assert.equal(s.db.getMeta('pendingRestoreSmsPause'),'1');
+    s.block=null;
+    s.mount();
+    assert.deepEqual(s.db.loadAll(),after);
+    assert.equal(s.db.getMeta('pendingRestoreSmsPause'),'0');
+    assert.equal(s.autoSms,false);
+  });
+}
+test('an empty Excel import keeps the source, schedule and members',async t=>{
+  const s=fixture(t,false);
+  const before=s.db.loadAll();
+  s.autoSms=true;
+  assert.equal((await s.handlers['activate-excel-source'](null,[])).ok,false);
+  assert.equal(s.autoSms,true);
+  assert.deepEqual(s.db.loadAll(),before);
+  assert.equal(s.settings.mdbSync.filePath,'old.mdb');
+});

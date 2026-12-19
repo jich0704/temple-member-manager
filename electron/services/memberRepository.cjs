@@ -214,8 +214,8 @@ function createMemberRepository(userDataPath) {
   }
 
   // 검사 보류를 명단 교체로 해소하면 이전 예약이 새 명단으로 나가지 않도록 한다.
-  function pauseScheduleOnPendingReplacement() {
-    if (getMetaStmt.get('mdbParticipantCheckV1')?.value === 'pending') {
+  function pauseScheduleOnPendingReplacement(sourceChanged = false) {
+    if (sourceChanged || getMetaStmt.get('mdbParticipantCheckV1')?.value === 'pending') {
       setMetaStmt.run('pendingRestoreSmsPause', '1');
     }
   }
@@ -576,8 +576,16 @@ function createMemberRepository(userDataPath) {
       }
       
       if (search) {
-        whereClause += ' AND (name LIKE ? OR phone LIKE ?)';
-        params.push(`%${search}%`, `%${search}%`);
+        // Keep the displayed name and household head searchable independently.
+        const term = '%' + search + '%';
+        whereClause += " AND (name LIKE ? OR phone LIKE ? OR json_extract(data_json, '$.대주') LIKE ?";
+        params.push(term, term, term);
+        const digits = search.replace(/[ ()-]/g, '');
+        if (/^[0-9]+$/.test(digits)) {
+          whereClause += " OR replace(replace(replace(replace(phone, '-', ''), ' ', ''), '(', ''), ')', '') LIKE ?";
+          params.push('%' + digits + '%');
+        }
+        whereClause += ')';
       }
       
       if (statusFilter !== '전체') {
@@ -725,14 +733,14 @@ function createMemberRepository(userDataPath) {
       });
     },
 
-    commitMdbFullSync(syncId, { pendingConfig } = {}) {
+    commitMdbFullSync(syncId, { pendingConfig, pauseSms = false } = {}) {
       return withTransaction(() => {
         const stagedCount = Number(countStagingBySyncId.get(syncId).count || 0);
         if (!stagedCount) {
           throw new Error('가져올 MDB 회원이 없어 기존 명단을 유지했습니다. 파일과 검색 조건을 확인해 주세요.');
         }
         // 마지막 페이지까지 성공했을 때만 현재 화면 데이터를 교체한다.
-        pauseScheduleOnPendingReplacement();
+        pauseScheduleOnPendingReplacement(pauseSms);
         preserveBeforeReplacement();
         deleteAllMembers.run();
         copyStagingToMembers.run(syncId);
@@ -749,7 +757,7 @@ function createMemberRepository(userDataPath) {
       });
     },
 
-    replaceFromExcel(members) {
+    replaceFromExcel(members, { pauseSms = false } = {}) {
       if (!Array.isArray(members) || members.some(m => !m || typeof m !== 'object' || Array.isArray(m)) ||
           !members.some(m => Object.entries(m).some(([key, value]) => key !== 'status' && asText(value).trim()))) {
         throw new Error('가져올 엑셀 회원 데이터가 없습니다.');
@@ -761,7 +769,7 @@ function createMemberRepository(userDataPath) {
         preserveBeforeReplacement();
         deleteAllMembers.run();
         for (const member of members) saveAuto({ ...member, source: 'excel' });
-        pauseScheduleOnPendingReplacement();
+        pauseScheduleOnPendingReplacement(pauseSms);
         // 별도 파일의 MDB 설정 정리 전에 앱이 종료돼도 다음 시작 시 처리한다.
         setMetaStmt.run('pendingMdbConfig', '');
         setMetaStmt.run('pendingMdbDisconnect', '1');

@@ -68,7 +68,10 @@ function mountTemple(ipc, cwd) {
     let pausedForUpdate = updateStatus.state === 'checking' && repository.getMeta('updateAutoPausedV1') === '1'
       && !store.get('autoSmsConfig.enabled');
     const update = createParticipantUpdate(repository, updateStatus, () => pausedForUpdate && !store.get('autoSmsConfig.enabled'));
-    const { validateTargets } = setupMemberService(ipc, repository, update.beforeChange);
+    const { validateTargets } = setupMemberService(ipc, repository, () => {
+      if (restoreSafety.isSending()) throw new Error('문자 발송이 끝난 뒤 명단을 변경해 주세요.');
+      update.beforeChange();
+    });
     const restoreSafety = {
       isSending: () => sms.isSending() || stopSms.isRunning(),
       pauseAutoSms: () => {

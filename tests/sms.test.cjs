@@ -426,3 +426,31 @@ for (const source of ['excel', 'mdb']) {
     }
   });
 }
+
+test('zero targets or disabled halls do not consume the day; no resend after successful correction',async t=>{
+  const f=fixture(t,[a]);
+  f.config.locationEnabled={A:false};
+  await f.run();
+  assert.equal(f.state.lastAutoSmsRunDate,undefined);
+  f.handlers['save-auto-sms-config'](null,{ ...f.config, locationEnabled:{B:true} });
+  await f.run(1);
+  assert.equal(f.state.lastAutoSmsRunDate,undefined);
+  f.handlers['save-auto-sms-config'](null,{ ...f.config, locationEnabled:{A:true} });
+  f.replies.push(response(1,0));
+  await f.run(1);
+  await f.run(1);
+  assert.equal(f.calls.length,1);
+});
+test('missing tokens never reach manual or scheduled transports and aliases preserve zero',async t=>{
+  const f=fixture(t,[a]);
+  f.config.rules[0].template='{생일}';
+  await f.run();
+  await f.handlers['send-sms'](null,{targets:[a],message:'안내 {notfound}'});
+  assert.equal(f.calls.length,0);
+  const render=require('../electron/services/smsPolicy.cjs').renderSms;
+  const msg=render('{위치명} {가족순서} {최종납부월}',{인등위치:'A',가족순서:0,납부만료월:'2027-04'});
+  assert.equal(msg.text,'A 0 2027-04');
+  assert.equal(msg.error,undefined);
+  assert.ok(render('{미상}',{}).error);
+  assert.equal(render('{대주}',{대주:'{이름}'}).text,'{이름}');
+});

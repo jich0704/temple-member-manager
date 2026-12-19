@@ -72,4 +72,16 @@ function historyTarget(member) {
   };
 }
 
-module.exports = { getConfig, isOptedOut, mergeOutcome, writeJson, messageError, historyTarget, historyKey };
+function renderSms(template, fields) {
+  let missing;
+  const text = template.replace(/\{([^{}]+)\}/g, (match, key) => {
+    let value = Object.hasOwn(fields, key) ? fields[key] : undefined;
+    if (key === '위치명' && !String(value ?? '').trim()) value = fields['인등위치'];
+    if (key === '최종납부월' && !String(value ?? '').trim()) value = fields['납부만료월'] ?? value;
+    if (value == null) missing ??= match;
+    return value == null ? match : String(value);
+  });
+  return { text, error: missing && ('명단에 ' + missing + ' 항목이 없습니다. 문자 내용을 확인해 주세요.') };
+}
+
+module.exports = { renderSms, getConfig, isOptedOut, mergeOutcome, writeJson, messageError, historyTarget, historyKey };

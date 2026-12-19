@@ -199,3 +199,25 @@ test('a cancelled read releases the current Excel roster and its send status tog
   assert.equal(service.dispose.canSend(), true);
   assert.equal(db.loadAll()[0].name, 'Excel');
 });
+
+test('대주, 동참자, 전화번호 검색 및 납부월 누락 표시는 원본 행을 바꾸지 않는다', t => {
+  const { db } = fixture(t);
+  db.replaceFromExcel([
+    { 동참자:'가온', 대주:'우리집', phone:'010-1111-2233', 최종납부월:'', status:'활동' },
+    { 동참자:'나래', 대주:'새집', phone:'01033334444', 최종납부월:'', status:'보류' },
+    { 동참자:'다솜', 대주:'다른집', 최종납부월:'2028-12', status:'활동' },
+  ]);
+  const before = db.loadAll();
+  const ipc = {};
+  const service = require('../electron/services/memberService.cjs')({handle:(k,fn)=>ipc[k]=fn}, db);
+  const find = search => ipc['get-members-page'](null, {search}).members;
+  const [row] = find('우리집');
+  assert.equal(row.동참자, '가온');
+  assert.equal(row.status, '납부월 확인');
+  for (const term of ['가온','01011112233','010 1111 2233']) assert.deepEqual(find(term),[row]);
+  assert.equal(find('010-3333-4444')[0].status, '보류');
+  assert.equal(find('다솜')[0].status, '활동');
+  service.validateTargets([row]);
+  assert.throws(() => service.validateTargets([{...row,phone:'010-0000-0000'}]));
+  assert.deepEqual(db.loadAll(), before);
+});

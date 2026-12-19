@@ -2,7 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const { randomUUID } = require('node:crypto');
 const { BATCH_LIMIT, senderDigits, sendOnce } = require('./smsTransport.cjs');
-const { getConfig, isOptedOut, mergeOutcome, historyTarget, messageError, writeJson } = require('./smsPolicy.cjs');
+const { renderSms, getConfig, isOptedOut, mergeOutcome, historyTarget, messageError, writeJson } = require('./smsPolicy.cjs');
 
 const RETRY_DELAY = 15 * 60 * 1000;
 
@@ -34,6 +34,7 @@ module.exports = function setupAutoSmsService(ipcMain, store, getSolapiSession, 
   let disposed = false;
   let running = false;
   let configVersion = 0;
+  let emptyRun;
 
   ipcMain.handle('get-auto-sms-config', () => {
     const config = getConfig(store);
@@ -52,6 +53,9 @@ module.exports = function setupAutoSmsService(ipcMain, store, getSolapiSession, 
     if (!settings?.solapiApiKey || !settings.solapiApiSecret || !canSend()) return;
     const config = getConfig(store);
     if (!config?.enabled || !/^([01]\d|2[0-3]):[0-5]\d$/.test(config.time)) return;
+    // An incomplete schedule must not consume today's run before a location/rule is enabled.
+    if (!config.rules?.some(rule => rule.enabled && rule.template) ||
+        !Object.values(config.locationEnabled ?? {}).includes(true)) return;
     const version = configVersion;
     const now = new Date();
     const day = localDay(now);
@@ -61,6 +65,9 @@ module.exports = function setupAutoSmsService(ipcMain, store, getSolapiSession, 
     const retry = store.get('lastAutoSmsRunDate') === day;
     const retryAt = store.get('autoSmsRetryAt');
     if (retry && (!retryAt || now.getTime() < retryAt)) return;
+    const revision = memberRepository.getRosterRevision?.();
+    if (!retry && revision && emptyRun?.day === day && emptyRun.version === version &&
+        emptyRun.local === revision.local && emptyRun.external === revision.external) return;
     const stillCurrent = () => !disposed && version === configVersion && getSolapiSession() === settings
       && localDay(new Date()) === day && canSend();
     let from;
@@ -80,6 +87,7 @@ module.exports = function setupAutoSmsService(ipcMain, store, getSolapiSession, 
     // 접수 직후 동기화·로그아웃으로 이후 규칙을 처리하지 못해도 예약은 이력에 남는다.
     // 첫 실행이 중단된 경우에는 남은 규칙을 먼저 처리하고 같은 날의 예약을 복구한다.
     let nextRetryAt = 0;
+    let hadTargets = false;
     if (!retry) {
       for (const entry of Object.values(readLog(logPath))) {
         if (entry?.retryDay === day) {
@@ -93,6 +101,7 @@ module.exports = function setupAutoSmsService(ipcMain, store, getSolapiSession, 
       const log = readLog(logPath);
       const rows = memberRepository.getAutoSmsCandidates({ warningDays: 30 });
       const candidates = collectTargets(rows, rule, config, today, log, day, retry);
+      if (candidates.length) hadTargets = true;
       for (let offset = 0; offset < candidates.length; offset += BATCH_LIMIT) {
         if (!stillCurrent()) return;
         const page = candidates.slice(offset, offset + BATCH_LIMIT);
@@ -160,6 +169,11 @@ module.exports = function setupAutoSmsService(ipcMain, store, getSolapiSession, 
       }
     }
     if (disposed) return;
+    // No work: avoid scanning every minute but allow a corrected schedule today.
+    if (!retry && !hadTargets && !nextRetryAt) {
+      emptyRun = { day, version, ...revision };
+      return;
+    }
     store.set('autoSmsRetryAt', nextRetryAt);
     store.set('lastAutoSmsRunDate', day);
     if (!retry && nextRetryAt && nextRetryAt <= Date.now() && stillCurrent()) await run();
@@ -216,9 +230,8 @@ function collectTargets(rows, rule, config, today, log, day, retry) {
       || log[[location, lamp || member.mdbReceiveMemberId || member.index || phone, ...suffix].join('_')]
       || (!lamp && log[JSON.stringify([location, phone, name, ...rawSuffix])]);
     const macros = { ...member, '대주': member['대주'] || name, '최종납부월': paymentMonth, '만료일': paymentMonth + '-' + expiry.getDate(), '남은일수': days };
-    const text = rule.template.replace(/\{([^{}]+)\}/g, (match, field) =>
-      Object.hasOwn(macros, field) ? String(macros[field] ?? '') : match);
-    const target = { key, member, phone, name, text, error: !phone ? '전화번호가 비어 있습니다.' : messageError(text) };
+    const { text, error: templateError } = renderSms(rule.template, macros);
+    const target = { key, member, phone, name, text, error: !phone ? '전화번호가 비어 있습니다.' : templateError || messageError(text) };
     const identity = JSON.stringify([phone, clean(name), ...suffix, clean(text)]);
     const group = groups.get(groupKey) || { members: new Map(), location, lamp };
     if (isOptedOut(member)) group.optedOut = true;

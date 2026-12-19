@@ -3,11 +3,11 @@ const fs = require('node:fs');
 const path = require('path');
 const Store = require('electron-store').default;
 const { autoUpdater } = require('electron-updater');
-const { DropboxUpdateProvider, dropboxDownloadUrl, compareSemver } = require('./services/dropboxUpdateProvider.cjs');
+const { checkUpdateProject, DropboxUpdateProvider, dropboxDownloadUrl, compareSemver } = require('./services/dropboxUpdateProvider.cjs');
 
 const { initializeStorage, mountTemple } = require('./services/templeServices.cjs');
 const { registerTempleSessions, verifyAccount } = require('./services/templeSession.cjs');
-const { readLegacyWindowState } = require('./services/templeStorage.cjs');
+const { readLegacyWindowState, projectStorageRoot } = require('./services/templeStorage.cjs');
 
 let windowStore;
 let mainWindow;
@@ -127,6 +127,7 @@ async function checkForMacDropboxUpdate({ silent = true } = {}) {
     throw new Error(`업데이트 정보 조회 실패 (HTTP ${res.status})`);
   }
   const data = await res.json();
+  checkUpdateProject(data, require('../dist/temple-project.json'), 'mac');
   const macInfo = data?.mac;
   const remoteVersion = typeof macInfo?.version === 'string' ? macInfo.version : '';
   const currentVersion = app.getVersion();
@@ -183,10 +184,12 @@ function setupAutoUpdater() {
 
   try {
     const configPath = path.join(process.resourcesPath, 'dropbox-update.json');
-    const { manifestUrl } = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    const { manifestUrl, projectId } = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    if (!projectId || projectId !== require('../dist/temple-project.json')) return false;
     autoUpdater.setFeedURL({
       provider: 'custom',
       updateProvider: DropboxUpdateProvider,
+      projectId,
       manifestUrl,
     });
     autoUpdater.disableDifferentialDownload = true;
@@ -312,7 +315,8 @@ async function startApp() {
   const projectId = app.isPackaged ? require('../dist/temple-project.json') : env.VITE_FIREBASE_PROJECT_ID;
   const allowLocal = !app.isPackaged && env.VITE_ENABLE_LOCAL_AUTH_BYPASS === 'true';
   closeTemple = registerTempleSessions({
-    ipcMain, root, initialize: initializeStorage, mount: mountTemple, choose: chooseLegacyOwner,
+    ipcMain, root: app.isPackaged ? projectStorageRoot(root, projectId) : root,
+    initialize: initializeStorage, mount: mountTemple, choose: chooseLegacyOwner,
     verify: account => verifyAccount(account, { projectId, allowLocal, fetch: net.fetch.bind(net) }),
     trusted: event => event.sender === mainWindow?.webContents && event.senderFrame === event.sender.mainFrame,
   });

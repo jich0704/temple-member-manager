@@ -33,7 +33,7 @@ function printUsage() {
 
 const loginId = getOption('--login-id')?.trim();
 const templeName = getOption('--temple-name')?.trim();
-const password = getOption('--password');
+const password = getOption('--password') ?? (hasOption('--master') ? process.env.TEMPLE_SETUP_MASTER_PASSWORD : undefined);
 const activeOption = getOption('--active');
 const resetPassword = hasOption('--reset-password');
 const masterAdmin = hasOption('--master');

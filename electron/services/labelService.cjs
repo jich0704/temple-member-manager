@@ -143,9 +143,15 @@ module.exports = function setupLabelService(ipc, repository, canSend, store) {
       // 토큰에는 자리 식별자만 담고, 미리본 모든 신청자와 해당 연결의 버전을 로그인별로 검증한다.
       const seat = Buffer.from(JSON.stringify([hall, lamp, memberId])).toString('base64url');
       const signature = createHmac('sha256', secret).update(seat).update(fingerprint).digest('base64url');
+      const token = seat + '.' + signature;
+      // 화면은 행 토큰으로 조회한다. 발송 권한과 표시 상태의 유효 범위만 분리한다.
+      const statusKey = binding && current && !issue && !changed
+        ? createHmac('sha256', secret).update(JSON.stringify([binding.version, memberId, name])).digest('base64url')
+        : undefined;
+      if (statusKey) delivery?.observe(statusKey, token);
       return {
         memberId, hall, lamp, name, deviceId: binding?.device_id ?? null, issue, changed,
-        token: seat + '.' + signature, participants,
+        token, statusKey, participants,
       };
     }
 

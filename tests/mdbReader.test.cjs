@@ -164,3 +164,37 @@ for (const withDeleted of [true, false]) {
       unchanged();
     });
 }
+
+for(const fallback of [false,true]){
+  test('non-ANSI MDB filename keeps the original source and schedule on reread '+(fallback?'ADO':'helper'),
+    { skip: process.platform!=='win32' },async t=>{
+    const file=fixture(t,true);
+    const copy=path.join(path.dirname(file),'명단-🪷.mdb');
+    fs.copyFileSync(file,copy);
+    const db=require('../electron/services/memberRepository.cjs')(path.dirname(file));
+    const settings=new Map();
+    const h={};
+    let enabled=true;
+    const dispose=loadService(fallback)({handle(k,fn){h[k]=fn;}},db,settings,new EventEmitter(),{
+      isSending:()=>false,pauseAutoSms:()=>{enabled=false;}
+    });
+    try{
+      const config={filePath:copy,enabled:false};
+      const check=await h['test-mdb-connection'](null,config);
+      assert.equal(check.ok,true,check.error);
+      for(let i=0;i<2;i++){
+        const result=await h['sync-mdb-now'](null,config);
+        assert.equal(result.ok,true,result.error);
+        assert.equal(enabled,i===1);
+        assert.equal(settings.get('mdbSync').filePath,copy);
+        assert.equal(db.count(),1);
+        enabled=true;
+      }
+      assert.deepEqual(fs.readFileSync(file),fs.readFileSync(copy));
+    }finally{
+      dispose();db.close();
+      fs.rmSync(copy,{force:true});
+      fs.rmSync(copy.replace('.mdb','.ldb'),{force:true});
+    }
+  });
+}

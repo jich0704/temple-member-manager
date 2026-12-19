@@ -14,7 +14,7 @@ function runCommand(cmd, args, options = {}) {
     cwd: options.cwd || ROOT_DIR,
     stdio: options.capture ? 'pipe' : 'inherit',
     encoding: 'utf8',
-    shell: IS_WIN,
+    shell: options.shell ?? IS_WIN,
     env: { ...process.env, ...(options.env || {}) },
   });
   if (result.status !== 0) {
@@ -38,7 +38,7 @@ function findLatestServiceAccountJson(projectId) {
     .sort((a, b) => b.mtimeMs - a.mtimeMs);
 
   const exactMatch = files.find((f) => projectId && f.name.includes(projectId));
-  return (exactMatch || files[0])?.fullPath || '';
+  return exactMatch?.fullPath || '';
 }
 
 function parseJsonFromOutput(raw) {
@@ -77,7 +77,7 @@ async function main() {
 
     // 2. 프로젝트 ID 입력 및 웹 앱 SDK 설정 추출 → .env 생성
     const projectId = await ask(rl, '\n2단계) 연결할 Firebase 프로젝트 ID를 입력하세요');
-    if (!projectId) throw new Error('Firebase 프로젝트 ID는 필수입니다.');
+    if (!/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(projectId)) throw new Error('Firebase 프로젝트 ID를 확인하세요.');
 
     console.log(`\n[${projectId}] 웹 앱 설정을 조회합니다...`);
     let appId = '';
@@ -115,8 +115,12 @@ async function main() {
       { capture: true }
     );
     const sdkJson = parseJsonFromOutput(sdkRaw);
-    const cfg = sdkJson.result?.sdkConfig || sdkJson.result || {};
+    const web = sdkJson.result?.sdkConfig || sdkJson.result || {};
+    const cfg = typeof web === 'string' ? JSON.parse(web) : web;
 
+    if (!cfg.apiKey || !cfg.messagingSenderId || cfg.projectId !== projectId || (cfg.appId && cfg.appId !== appId)) {
+      throw new Error('선택한 프로젝트와 Firebase 웹 앱 설정이 일치하지 않습니다.');
+    }
     const envContent = [
       '# Firebase 프로젝트 연동 설정 (npm run firebase:setup 자동 생성)',
       `VITE_FIREBASE_API_KEY=${cfg.apiKey || ''}`,
@@ -154,16 +158,37 @@ async function main() {
       throw new Error(`서비스 계정 JSON 파일을 찾을 수 없습니다: ${keyPath}`);
     }
 
+    const serviceAccount = JSON.parse(fs.readFileSync(keyPath, 'utf8'));
+    if (serviceAccount.type !== 'service_account' || serviceAccount.project_id !== projectId) {
+      throw new Error('선택한 현장의 서비스 계정 JSON을 사용하세요. 마스터를 생성하지 않았습니다.');
+    }
+
     const masterId = await ask(rl, '운영 마스터 로그인 아이디', 'master');
+    if (!/^[A-Za-z0-9._-]{3,64}$/.test(masterId)) throw new Error('마스터 아이디를 확인하세요.');
     const masterPw = await ask(rl, '운영 마스터 비밀번호 (10자 이상 권장)');
     if (!masterPw) throw new Error('마스터 비밀번호를 입력해 주세요.');
 
     runCommand(
-      'node',
-      ['scripts/manage-temple-account.mjs', '--master', '--login-id', masterId, '--password', masterPw],
-      { env: { GOOGLE_APPLICATION_CREDENTIALS: keyPath } }
+      process.execPath,
+      ['scripts/manage-temple-account.mjs', '--master', '--login-id', masterId],
+      { shell: false, env: {
+        GOOGLE_APPLICATION_CREDENTIALS: path.resolve(keyPath), FIREBASE_SERVICE_ACCOUNT_JSON: '',
+        GOOGLE_CLOUD_PROJECT: projectId, GCLOUD_PROJECT: projectId, TEMPLE_SETUP_MASTER_PASSWORD: masterPw,
+      } }
     );
     console.log('✅ 운영 마스터 계정 생성 완료');
+
+    // Only the six client fields belong in the release catalog. Never export admin credentials.
+    const site = {
+      apiKey: cfg.apiKey, projectId, authDomain: cfg.authDomain || projectId + '.firebaseapp.com',
+      storageBucket: cfg.storageBucket || projectId + '.firebasestorage.app',
+      messagingSenderId: String(cfg.messagingSenderId), appId: cfg.appId || appId,
+    };
+    const registration = path.join(ROOT_DIR, 'output', projectId + '.web.json');
+    fs.mkdirSync(path.dirname(registration), { recursive: true });
+    fs.writeFileSync(registration, JSON.stringify([site], null, 2) + '\n', 'utf8');
+    console.log('Dropbox 현장 등록용 웹 설정 파일', registration);
+    console.log('Dropbox 자동 업데이트를 쓰는 현장은 다음 단계에서 n을 선택하고 production에서 배포하세요.');
 
     // 6. 선택: 운영 설치본(.exe) 즉시 빌드
     const runBuild = await ask(rl, '\n6단계) 지금 바로 운영 Windows 설치 파일(npm run dist)을 빌드할까요? (y/n)', 'n');

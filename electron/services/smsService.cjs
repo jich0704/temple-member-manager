@@ -3,7 +3,7 @@ const os = require('os');
 const path = require('path');
 const { SolapiMessageService } = require('solapi');
 const { randomUUID } = require('node:crypto');
-const { isOptedOut, mergeOutcome, messageError, historyTarget } = require('./smsPolicy.cjs');
+const { renderSms, isOptedOut, mergeOutcome, messageError, historyTarget } = require('./smsPolicy.cjs');
 const { senderDigits, sendOnce, BATCH_LIMIT } = require('./smsTransport.cjs');
 const createSmsHistory = require('./smsHistory.cjs');
 
@@ -148,11 +148,10 @@ module.exports = function setupSmsService(ipcMain, getSolapiSession, app, valida
         const invalid = [];
         const messages = [];
         for (const target of selected) {
-          const text = message.replace(/\{([^{}]+)\}/g, (match, key) =>
-            Object.hasOwn(target, key) ? String(target[key] ?? '') : match);
+          const { text, error: templateError } = renderSms(message, target);
           const { phone } = historyTarget(target);
           const error = isOptedOut(target) ? '문자 수신 미동의로 발송에서 제외했습니다.'
-            : !phone ? '전화번호가 비어 있습니다.' : messageError(text);
+            : !phone ? '전화번호가 비어 있습니다.' : templateError || messageError(text);
           if (error) invalid.push({ phone, error });
           else messages.push({ to: phone, from, text });
         }

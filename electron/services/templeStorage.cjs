@@ -206,4 +206,12 @@ function prepareStorage(root, templeId, local, choice, initialize) {
   }
 }
 
-module.exports = { locateStorage, prepareStorage, readLegacyWindowState };
+// Keep 1.0.7's existing storage (including unclaimed backups) in its original project.
+// A new deployment must never offer another project's legacy files for import.
+function projectStorageRoot(root, projectId) {
+  if (projectId === 'temple-member-manager') return root;
+  if (!projectId || typeof projectId !== 'string') throw Error('Firebase 프로젝트를 확인해 주세요.');
+  return path.join(root, 'projects', createHash('sha256').update(projectId).digest('hex'));
+}
+
+module.exports = { locateStorage, prepareStorage, readLegacyWindowState, projectStorageRoot };

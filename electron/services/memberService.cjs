@@ -7,6 +7,17 @@ function storedFields(member) {
   return fields;
 }
 
+// 화면에만 누락 여부를 표시한다. 원본 행과 내보내기용 자료는 바꾸지 않는다.
+function forDisplay(member) {
+  const empty = value => !String(value ?? '').trim() || String(value).trim() === '-';
+  const hasMonthColumn = member.source === 'mdb' || Object.hasOwn(member, '최종납부월') || Object.hasOwn(member, '납부만료월');
+  if (hasMonthColumn && empty(member['최종납부월']) && empty(member['납부만료월'])
+    && empty(member['상태']) && (empty(member.status) || member.status === '활동')) {
+    return { ...member, status: '납부월 확인' };
+  }
+  return member;
+}
+
 module.exports = function setupMemberService(ipcMain, memberRepository, beforeChange = () => {}) {
   function validateTargets(targets) {
     if (!Array.isArray(targets) || !targets.length) throw new Error('선택한 회원이 없습니다.');
@@ -18,7 +29,8 @@ module.exports = function setupMemberService(ipcMain, memberRepository, beforeCh
       }
       seen.add(id);
       const current = memberRepository.getMemberById(id);
-      if (!current || !isDeepStrictEqual(storedFields(current), storedFields(target))) {
+      if (!current || (!isDeepStrictEqual(storedFields(current), storedFields(target))
+        && !isDeepStrictEqual(storedFields(forDisplay(current)), storedFields(target)))) {
         throw new Error('선택한 회원 정보가 변경되었거나 삭제되었습니다. 최신 명단에서 다시 선택해 주세요.');
       }
     }
@@ -47,7 +59,8 @@ module.exports = function setupMemberService(ipcMain, memberRepository, beforeCh
   });
 
   ipcMain.handle('get-members-page', (_event, options) => {
-    return memberRepository.getMembersPage(options);
+    const page = memberRepository.getMembersPage(options);
+    return { ...page, members: page.members.map(forDisplay) };
   });
 
   ipcMain.handle('get-location-stats', (_event, options) => {

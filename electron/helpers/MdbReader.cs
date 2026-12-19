@@ -72,12 +72,31 @@ class MdbReader
         return options.TryGetValue(key, out value) ? value : defaultValue;
     }
 
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern uint GetShortPathName(string path, StringBuilder buffer, int capacity);
+
+    // Jet 4 uses the Windows ANSI code page even for Unicode OLE DB input.
+    // Only change the path passed to Jet, never the saved source or its file.
+    static string JetPath(string path)
+    {
+        var enc = Encoding.Default;
+        if (enc.GetString(enc.GetBytes(path)) == path) return path;
+        var buffer = new StringBuilder(32768);
+        uint n = GetShortPathName(path, buffer, buffer.Capacity);
+        if (n > 0 && n < buffer.Capacity)
+        {
+            string alias = buffer.ToString();
+            if (enc.GetString(enc.GetBytes(alias)) == alias) return alias;
+        }
+        throw new ArgumentException("MDB 경로를 읽을 수 없습니다. 영문 폴더와 파일명을 사용해 주세요.");
+    }
+
     static OleDbConnection OpenConnection(string path, string password)
     {
         // Jet의 기본 연결은 조회만 해도 MDB를 갱신할 수 있다.
         var options = new OleDbConnectionStringBuilder();
         options.Provider = "Microsoft.Jet.OLEDB.4.0";
-        options.DataSource = path;
+        options.DataSource = JetPath(path);
         options["Jet OLEDB:Database Password"] = password;
         options["Mode"] = "Read";
         var connection = new OleDbConnection(options.ConnectionString);

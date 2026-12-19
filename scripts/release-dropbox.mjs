@@ -1,3 +1,4 @@
+import { checkDestination, originalProject } from './release-sites.mjs';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -148,6 +149,12 @@ async function main() {
   }
 
   const config = loadDropboxConfig();
+  const fromBuild = () => JSON.parse(readFileSync('dist/temple-project.json','utf8'));
+  const projectId = process.env.VITE_FIREBASE_PROJECT_ID || (skipBuild ? fromBuild() : originalProject);
+  if (!projectId || (projectId !== originalProject && !config.folder.endsWith('/site-' + projectId))) {
+    throw Error('Firebase 프로젝트와 Dropbox 현장 폴더를 확인하세요.');
+  }
+  if (skipBuild && process.env.CI) throw Error('운영 배포는 현장별 새 빌드가 필요합니다.');
   if (!config.appKey || !config.refreshToken) {
     throw new Error(
       'Dropbox 자동 배포 설정(.env.dropbox.local)이 없습니다.\n먼저 최초 1회 설정을 실행하세요: npm.cmd run dropbox:setup',
@@ -164,11 +171,12 @@ async function main() {
 
   const manifestDropboxPath = joinDropboxPath(config.folder, 'dropbox-latest.json');
   await ensureUpdateManifest(accessToken, manifestDropboxPath);
+  checkDestination(await downloadSmallJson(accessToken, manifestDropboxPath), projectId);
   const manifestUrl = await getOrCreatePublicViewLink(accessToken, manifestDropboxPath);
   if (!process.env.CI && manifestUrl !== config.manifestUrl) {
     saveDropboxConfig({ ...config, manifestUrl });
   }
-  console.log(`      고정 링크: ${manifestUrl}`);
+  if (!process.env.CI) console.log(`      고정 링크: ${manifestUrl}`);
 
   // 2. 버전 올리기 (옵션)
   if (bump) {
@@ -195,7 +203,9 @@ async function main() {
   }
 
   // 기존 매니페스트를 읽어 다른 OS 배포 정보(win ↔ mac)를 유지하면서 병합
+  if (fromBuild() !== projectId) throw Error('빌드한 Firebase 프로젝트가 배포 대상과 다릅니다.');
   const existingManifest = await downloadSmallJson(accessToken, manifestDropboxPath);
+  checkDestination(existingManifest, projectId);
   const manifestLocalPath = path.join(releaseDir, 'dropbox-latest.json');
   let nextManifest;
   let verifySize = null;
@@ -223,11 +233,13 @@ async function main() {
 
     nextManifest = {
       ...existingManifest,
+      projectId,
       version,
       installerUrl,
       sha512,
       size,
       win: {
+        projectId,
         version,
         installerUrl,
         sha512,
@@ -271,8 +283,10 @@ async function main() {
 
     nextManifest = {
       ...existingManifest,
+      projectId,
       version: existingManifest.win?.version || existingManifest.version || version,
       mac: {
+        projectId,
         version,
         dmgUrl: dmgUrl || undefined,
         zipUrl: zipUrl || undefined,
@@ -293,7 +307,19 @@ async function main() {
 
   // 6. 외부(비로그인) 다운로드 최종 검증
   console.log('[6/7] 외부(비로그인) 다운로드 최종 검증 중...');
-  await verifyPublicManifest(manifestUrl, version, verifySize, platform);
+  // 동일 버전을 교체하면 Dropbox가 한동안 예전 매니페스트를 반환할 수 있다.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const published = await verifyPublicManifest(manifestUrl, version, verifySize, platform);
+      if (published.projectId !== projectId || published[platform]?.sha512 !== nextManifest[platform].sha512) {
+        throw Error('공개된 설치파일의 프로젝트 또는 해시가 다릅니다.');
+      }
+      break;
+    } catch (err) {
+      if (attempt >= 5) throw err;
+      await new Promise(resolve => setTimeout(resolve, 3000 * (attempt + 1)));
+    }
+  }
 
   // 7. 새 버전 배포·검증 성공 후 구버전 자동 정리 (기본: 최신 2개 버전만 유지)
   if (keepVersions > 0) {
@@ -335,7 +361,7 @@ async function main() {
   console.log(`  Dropbox ${platformLabel} v${version} 원클릭 배포 및 검증 완료!`);
   console.log('======================================================');
   console.log(`배포 파일: ${uploadedSummary}`);
-  console.log(`고정 링크: ${manifestUrl}`);
+  if (!process.env.CI) console.log(`고정 링크: ${manifestUrl}`);
   if (platform === 'win') {
     console.log('Windows 사찰 PC에서 앱을 실행하면 백그라운드 자동 다운로드 후 재시작 팝업이 뜹니다.\n');
   } else {

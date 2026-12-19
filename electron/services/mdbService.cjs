@@ -16,6 +16,13 @@ const DEFAULT_CONFIG = {
 const MAX_SYNC_ROWS = 500000;
 const MDB_SYNC_PAGE_SIZE = 2000;
 const MDB_READER_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
+const busyMessage = '문자 발송이 끝난 뒤 명단을 변경해 주세요.';
+
+function sameMdbSource(active, draft) {
+  if (!active.filePath || !draft.filePath || active.keyword !== draft.keyword) return false;
+  const normalize = file => process.platform === 'win32' ? path.resolve(file).toLowerCase() : path.resolve(file);
+  return normalize(active.filePath) === normalize(draft.filePath);
+}
 const SYNC_DEBOUNCE_MS = 2500;
 
 function toPlainConfig(config = {}, includePassword = false) {
@@ -115,7 +122,50 @@ function runMdbReader(args, timeoutMs = 300000) {
   });
 }
 
-async function streamMdbRows(config, { since, afterReceiveMemberId = 0, pageSize = MDB_SYNC_PAGE_SIZE } = {}, handlers = {}) {
+// Some Jet builds expand an 8.3 alias back to an unsupported long filename.
+// Only retry a filename error on a local MDB. Never persist the temporary path.
+async function withJetFilename(config, read, retryable = () => true) {
+  const source = config.filePath;
+  const unsupported = message => process.platform === 'win32' && process.env.LOCALAPPDATA &&
+    /^[a-z]:[\\/].+\.mdb$/i.test(source) && /[^\x00-\x7f]/.test(source) &&
+    /not a valid file name|MDB 경로를 읽을 수 없습니다/i.test(message) && retryable();
+  try {
+    const result = await read(config);
+    if (result?.ok !== false || !unsupported(result.error)) return result;
+  } catch (err) {
+    if (!unsupported(err.message)) throw err;
+  }
+  const files = fs.promises;
+  const before = await files.stat(source, { bigint: true });
+  if (!before.isFile()) throw Error('MDB 파일을 확인하세요.');
+  const dir = await files.mkdtemp(path.join(process.env.LOCALAPPDATA, 'temple-jet-'));
+  const copy = path.join(dir, 'input.mdb');
+  try {
+    await files.copyFile(source, copy, fs.constants.COPYFILE_EXCL);
+    const after = await files.stat(source, { bigint: true });
+    if (before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs) {
+      throw Error('조회 중 MDB가 변경되어 기존 명단을 유지했습니다. 다시 시도해 주세요.');
+    }
+    return await read({ ...config, filePath: copy });
+  } finally {
+    // The directory was allocated just for this call. Jet may leave its own .ldb lock.
+    for (const file of [copy, path.join(dir, 'input.ldb')]) {
+      await files.rm(file, { force: true });
+    }
+    await files.rmdir(dir);
+  }
+}
+
+async function streamMdbRows(config, options, handlers) {
+  let started = false;
+  return withJetFilename(config, input => streamJetRows(input, options, {
+    ...handlers,
+    onPage(event, child) { started = true; return handlers.onPage?.(event, child); },
+    onPayments: handlers.onPayments && (rows => { started = true; return handlers.onPayments(rows); }),
+  }), () => !started);
+}
+
+async function streamJetRows(config, { since, afterReceiveMemberId = 0, pageSize = MDB_SYNC_PAGE_SIZE } = {}, handlers = {}) {
   const args = [
     'sync-stream',
     `--path=${config.filePath}`,
@@ -213,7 +263,17 @@ function Open-MdbConnection {
   $conn = New-Object -ComObject ADODB.Connection
   $options = New-Object System.Data.OleDb.OleDbConnectionStringBuilder
   $options.Provider = 'Microsoft.Jet.OLEDB.4.0'
-  $options['Data Source'] = $path
+  # Match MdbReader.JetPath when Jet cannot represent the chosen filename.
+  $jetPath = $path
+  $enc = [System.Text.Encoding]::Default
+  if ($enc.GetString($enc.GetBytes($path)) -cne $path) {
+    $fso = New-Object -ComObject Scripting.FileSystemObject
+    $jetPath = $fso.GetFile($path).ShortPath
+    if (!$jetPath -or $enc.GetString($enc.GetBytes($jetPath)) -cne $jetPath) {
+      throw 'MDB 경로를 읽을 수 없습니다. 영문 폴더와 파일명을 사용해 주세요.'
+    }
+  }
+  $options['Data Source'] = $jetPath
   $options['Jet OLEDB:Database Password'] = $password
   $options['Mode'] = 'Read'
   $conn.Open($options.ConnectionString)
@@ -309,7 +369,11 @@ try {
   return JSON.parse(extractJsonOutput(output));
 }
 
-async function readMdbRows(config, options = {}) {
+function readMdbRows(config, options) {
+  return withJetFilename(config, input => readJetRows(input, options));
+}
+
+async function readJetRows(config, options = {}) {
   const since = options.since ? formatAccessDate(options.since) : '';
   const afterReceiveMemberId = Math.max(0, Math.trunc(Number(options.afterReceiveMemberId || 0)));
   if (hasMdbReader()) {
@@ -709,6 +773,7 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
     if (!manual && update?.pending()) return { ok: false, error: update.status().message };
     if (isSyncing) return { ok: false, error: '이미 MDB 동기화가 진행 중입니다.' };
 
+    if (manual && restoreSafety?.isSending()) return { ok: false, error: busyMessage };
     const config = draft || getConfig(true);
     const active = getConfig();
     const startedAt = Date.now();
@@ -801,12 +866,16 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
             ...config, maxReceiveMemberId: full.maxId, lastUpdateScanAt: scanStartedAt,
             lastFullSyncAt: syncedAt, lastSyncAt: syncedAt, lastRowCount: rowCount, lastElapsedMs: elapsedMs,
           };
+          if (restoreSafety?.isSending()) throw new Error(busyMessage);
+          const pauseSms = !!restoreSafety && !sameMdbSource(active, config);
           settingsStore.set('mdbPending', { id: syncId, config: next });
           update?.beforeChange();
-          rowCount = memberRepository.commitMdbFullSync(syncId, { pendingConfig: syncId });
+          rowCount = memberRepository.commitMdbFullSync(syncId, {
+            pendingConfig: syncId, pauseSms,
+          });
           committed = true;
           pendingConfig = syncId;
-          restorePending = Boolean(update?.pending());
+          restorePending = pauseSms || Boolean(update?.pending());
           let warning;
           try { finishChanges(); update?.replaced(); } catch { warning = recoveryMessage; }
           restartPolling(initialMtime);
@@ -814,7 +883,7 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
             state: warning ? 'error' : 'idle', message: warning || 'MDB 동기화 완료: ' + rowCount.toLocaleString() + '건',
             rowCount, syncedAt, elapsedMs, error: warning || '',
           });
-          return { ok: true, warning, rowCount, sourceRows: full.processed, total: full.processed, incremental: false, elapsedMs, syncedAt, maxReceiveMemberId: full.maxId };
+          return { ok: true, warning, autoSmsPaused: pauseSms, rowCount, sourceRows: full.processed, total: full.processed, incremental: false, elapsedMs, syncedAt, maxReceiveMemberId: full.maxId };
         } finally {
           if (!committed && !disposed) {
             memberRepository.discardMdbFullSync(syncId);
@@ -1013,13 +1082,18 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
   ipcMain.handle('test-mdb-connection', async (_, patch = {}) => {
     const config = makeConfig(patch);
     if (!config.filePath) return { ok: false, error: 'MDB 파일을 먼저 선택해 주세요.' };
-    return testConnection(config);
+    try { return await withJetFilename(config, testConnection); }
+    catch { return { ok: false, error: 'MDB 파일을 열 수 없습니다. 파일 경로와 사용 권한을 확인하세요.' }; }
   });
   ipcMain.handle('sync-mdb-now', (_, patch = {}) => syncNow(makeConfig(patch)));
-  ipcMain.handle('get-mdb-sync-status', () => ({ ...lastStatus, canSend: canSend() }));
+  ipcMain.handle('get-mdb-sync-status', () => ({
+    ...lastStatus, canSend: canSend(),
+    rowCount: !isSyncing && getConfig().filePath ? memberRepository.count() : lastStatus.rowCount,
+  }));
 
   const disconnect = (commit, message, restoring = false) => {
     if (update?.status().state === 'checking') return { ok: false, error: '업데이트 검사가 끝난 뒤 명단을 변경해 주세요.' };
+    if (restoreSafety?.isSending()) return { ok: false, error: busyMessage };
     // 삭제·엑셀 교체와 해제 표식을 같은 트랜잭션에서 저장한다. 이후 설정 저장이
     // 실패해도 원본 MDB의 자동 감시를 재개하거나 성공한 교체를 실패로 알리지 않는다.
     if (recoveryPending()) return { ok: false, error: recoveryMessage };
@@ -1029,7 +1103,7 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
       result = commit();
     } catch (error) { return { ok: false, error: error.message }; }
     disconnectPending = true;
-    restorePending = restoring || Boolean(update?.pending());
+    restorePending = restoring || Boolean(update?.pending()) || memberRepository.getMeta('pendingRestoreSmsPause') === '1';
     stopPolling();
     catchUpRequired = correctionDue = false;
     let warning;
@@ -1051,7 +1125,11 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
     return disconnect(() => memberRepository.restorePreviousMembers(token, update?.verifyRestoreBackup), '직전 명단 복원 완료', true);
   });
   ipcMain.handle('clear-mdb-data', () => disconnect(() => memberRepository.clearMdbMembers(), '화면 데이터 초기화 완료'));
-  ipcMain.handle('activate-excel-source', (_, members) => disconnect(() => memberRepository.replaceFromExcel(members), 'MDB 연동 해제됨'));
+  ipcMain.handle('activate-excel-source', (_, members) => {
+    return disconnect(() => memberRepository.replaceFromExcel(members, {
+      pauseSms: !!restoreSafety,
+    }), 'MDB 연동 해제됨');
+  });
 
   ipcMain.handle('get-mdb-sync-logs', (_event, options) => {
     return memberRepository.getMdbSyncLogs(options);

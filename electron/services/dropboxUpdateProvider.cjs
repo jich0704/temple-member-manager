@@ -29,9 +29,16 @@ function compareSemver(a, b) {
   return 0;
 }
 
+function checkUpdateProject(data, projectId, platform) {
+  if (!projectId || data?.projectId !== projectId || data?.[platform]?.projectId !== projectId) {
+    throw Error('다른 현장의 업데이트는 설치할 수 없습니다.');
+  }
+}
+
 class DropboxUpdateProvider extends Provider {
   constructor(options, _updater, runtimeOptions) {
     super({ ...runtimeOptions, isUseMultipleRangeRequest: false });
+    this.projectId = options.projectId;
     this.manifestUrl = dropboxDownloadUrl(options.manifestUrl, '.json');
   }
 
@@ -41,6 +48,7 @@ class DropboxUpdateProvider extends Provider {
       { 'Cache-Control': 'no-cache' },
     ));
 
+    checkUpdateProject(raw, this.projectId, process.platform === 'darwin' ? 'mac' : 'win');
     if (process.platform === 'darwin') {
       const mac = raw?.mac;
       if (
@@ -76,4 +84,4 @@ class DropboxUpdateProvider extends Provider {
   }
 }
 
-module.exports = { DropboxUpdateProvider, dropboxDownloadUrl, compareSemver };
+module.exports = { checkUpdateProject, DropboxUpdateProvider, dropboxDownloadUrl, compareSemver };

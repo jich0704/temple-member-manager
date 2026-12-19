@@ -6,6 +6,10 @@ on:
       - production
   workflow_dispatch:
     inputs:
+      project:
+        description: '한 현장만 배포할 때 Firebase 프로젝트 ID 입력 (비우면 전체)'
+        required: false
+        type: string
       platform:
         description: '배포할 운영체제를 선택하세요'
         required: true
@@ -16,6 +20,9 @@ on:
           - win
           - mac
 
+permissions:
+  contents: read
+
 concurrency:
   group: dropbox-release-production
   cancel-in-progress: false
@@ -23,18 +30,30 @@ concurrency:
 jobs:
   guard:
     name: 운영 브랜치 및 시크릿 사전 점검
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
     runs-on: ubuntu-latest
     steps:
       - name: production 브랜치 전용 실행 확인
         run: |
-          if [ "${{ github.ref }}" != "refs/heads/production" ]; then
-            echo "::error::운영 자동 배포는 반드시 production 브랜치에서만 실행해야 합니다. (현재: ${{ github.ref }})"
+          if [ "$GITHUB_REF" != "refs/heads/production" ]; then
+            echo "::error::운영 자동 배포는 반드시 production 브랜치에서만 실행해야 합니다. (현재: $GITHUB_REF)"
             exit 1
           fi
           echo "운영 브랜치(production) 확인 완료"
 
-      - name: 필수 GitHub Secrets 설정 여부 확인
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 현장 목록 및 배포 설정 검증
+        id: plan
         env:
+          ONLY_PROJECT: ${{ inputs.project }}
+          DROPBOX_DEPLOY_FOLDER: ${{ secrets.DROPBOX_DEPLOY_FOLDER }}
+          FIREBASE_SITES_JSON: ${{ secrets.FIREBASE_SITES_JSON }}
           DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
           DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
           VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
@@ -54,16 +73,22 @@ jobs:
             echo "::error::GitHub Repository Settings > Secrets and variables > Actions 에 아래 시크릿을 등록하세요:$missing"
             exit 1
           fi
-          echo "필수 Secrets 검증 통과"
+          node scripts/release-sites.mjs --plan
 
   release-win:
     name: Windows (.exe) 빌드 및 Dropbox 배포
     needs: [guard]
     if: github.event_name == 'push' || inputs.platform == 'win' || inputs.platform == 'both'
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        deployment: ${{ fromJSON(needs.guard.outputs.targets) }}
     steps:
       - name: 저장소 체크아웃
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Node.js 22 설정
         uses: actions/setup-node@v4
@@ -74,9 +99,14 @@ jobs:
       - name: 의존성 설치
         run: npm ci
 
+      - name: 배포·회원·발송 회귀 검사
+        run: node --test tests/firebaseSetup.test.cjs tests/releaseSites.test.cjs tests/sms.test.cjs tests/mdbSession.test.cjs tests/labelDelivery.test.cjs tests/memberData.test.cjs tests/labels.test.cjs
+
       - name: Windows 빌드 · Dropbox 업로드 · 검증
         env:
           CI: 'true'
+          DEPLOYMENT_ID: ${{ matrix.deployment }}
+          FIREBASE_SITES_JSON: ${{ secrets.FIREBASE_SITES_JSON }}
           DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
           DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
           DROPBOX_DEPLOY_FOLDER: ${{ secrets.DROPBOX_DEPLOY_FOLDER }}
@@ -87,7 +117,7 @@ jobs:
           VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
           VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
           VITE_ENABLE_LOCAL_AUTH_BYPASS: 'false'
-        run: node scripts/release-dropbox.mjs --win
+        run: node scripts/release-sites.mjs --win
 
   release-mac:
     name: macOS (.dmg / .zip) 빌드 및 Dropbox 배포
@@ -100,9 +130,15 @@ jobs:
       (needs.release-win.result == 'success' || needs.release-win.result == 'skipped') &&
       (github.event_name == 'push' || inputs.platform == 'mac' || inputs.platform == 'both')
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        deployment: ${{ fromJSON(needs.guard.outputs.targets) }}
     steps:
       - name: 저장소 체크아웃
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Node.js 22 설정
         uses: actions/setup-node@v4
@@ -116,6 +152,8 @@ jobs:
       - name: macOS 빌드 · Dropbox 업로드 · 검증
         env:
           CI: 'true'
+          DEPLOYMENT_ID: ${{ matrix.deployment }}
+          FIREBASE_SITES_JSON: ${{ secrets.FIREBASE_SITES_JSON }}
           DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
           DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
           DROPBOX_DEPLOY_FOLDER: ${{ secrets.DROPBOX_DEPLOY_FOLDER }}
@@ -126,4 +164,4 @@ jobs:
           VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
           VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
           VITE_ENABLE_LOCAL_AUTH_BYPASS: 'false'
-        run: node scripts/release-dropbox.mjs --mac
+        run: node scripts/release-sites.mjs --mac

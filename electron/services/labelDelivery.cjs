@@ -15,6 +15,17 @@ module.exports = function setupDelivery(ipc, store, verify, client = esls, listB
   let job;
   const abort = new AbortController();
   const states = new Map();
+  const currentTokens = new Map();
+  function observe(key, token) {
+    if (!states.has(key) || currentTokens.get(key) === token) return;
+    currentTokens.set(key, token);
+    revision++;
+  }
+  function setState(row, value) {
+    const key = row.statusKey ?? row.token;
+    currentTokens.set(key, row.token);
+    states.set(key, value);
+  }
   const locks = new Map((saved?.pending || []).map(id=>[id,null]));
   const deferred = new Map(saved?.deferred || []);
   const offline = new Set(saved?.offline || []);
@@ -87,7 +98,7 @@ module.exports = function setupDelivery(ipc, store, verify, client = esls, listB
     store.set({design, labelTemplate:template, ...(next && {connection:next})});
     saved = next;
     draft = template;
-    if (changed) { tested=false; states.clear(); revision++; }
+    if (changed) { tested=false; states.clear(); currentTokens.clear(); revision++; }
   });
   ipc.handle('probe-labels',(_,input)=>client.inventory(esls.config(input,false),abort.signal));
   ipc.handle('configure-labels',async (_,input)=>{
@@ -115,7 +126,7 @@ module.exports = function setupDelivery(ipc, store, verify, client = esls, listB
         const next = {config,key:randomUUID(),pending:[]};
         store.set('connection',next);
         saved = next;
-        states.clear();
+        states.clear(); currentTokens.clear();
       }
       const key = saved.key;
       const stop = await client.listen(config,path(),items=>{
@@ -138,12 +149,12 @@ module.exports = function setupDelivery(ipc, store, verify, client = esls, listB
     locks.clear();
     offline.clear();
     sentHashes.clear();
-    states.clear();
+    states.clear(); currentTokens.clear();
     revision++;
     return info();
   });
   ipc.handle('label-status',(_,since)=>since === revision ? null : ({
-    revision,active:!!stopReceiver, tested, busy:!!job, states:Object.fromEntries(states), pending:[...locks.keys()],
+    revision,active:!!stopReceiver, tested, busy:!!job, states:Object.fromEntries(Array.from(states, ([key, state]) => [currentTokens.get(key) ?? key, state])), pending:[...locks.keys()],
     deferred:[...deferred.keys()], message:job?.message || '',
   }));
   ipc.handle('stop-label-queue',()=>{
@@ -171,8 +182,9 @@ module.exports = function setupDelivery(ipc, store, verify, client = esls, listB
     }
     persist([...locks.keys(),...group],waiting);
     for (const row of rows) {
-      locks.set(row.deviceId,row.token);
-      states.set(row.token,'결과 대기');
+      const key = row.statusKey ?? row.token;
+      locks.set(row.deviceId,key);
+      setState(row,'결과 대기');
     }
     revision++;
     try {
@@ -194,7 +206,7 @@ module.exports = function setupDelivery(ipc, store, verify, client = esls, listB
     }
     current.wake = null;
     for (const row of rows) if (locks.has(row.deviceId)) {
-      states.set(row.token,'결과 미확인');
+      setState(row,'결과 미확인');
     }
     revision++;
   }
@@ -253,7 +265,7 @@ module.exports = function setupDelivery(ipc, store, verify, client = esls, listB
         const row=bindings.get(id);
         if(!row || row.changed || row.issue || fingerprint(row)!==deferred.get(id)){
           waiting.delete(id);
-          if(row) states.set(row.token,'변경으로 취소');
+          if(row) setState(row,'변경으로 취소');
         } else tokens.push(row.token);
       }
       if(waiting.size!==deferred.size){ persist([...locks.keys()],waiting); revision++; }
@@ -271,7 +283,7 @@ module.exports = function setupDelivery(ipc, store, verify, client = esls, listB
   }
   const timer=setInterval(()=>recover().catch(()=>{/* Keep the queue for the next successful check. */}),15000);
   timer.unref();
-  return {checkBinding,recover,close(){
+  return {checkBinding,recover,observe,close(){
     clearInterval(timer);
     closed = true;
     abort.abort();

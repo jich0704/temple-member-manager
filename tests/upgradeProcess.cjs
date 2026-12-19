@@ -14,9 +14,9 @@ const root=path.dirname(cwd), kind=path.basename(cwd);
 assert.equal(path.dirname(root),fs.realpathSync(os.tmpdir()));
 assert.match(path.basename(root),/^temple-upgrade104-[A-Za-z0-9]+$/);
 assert.ok(['seeded','empty','offline'].includes(kind));
-assert.ok(['old','upgrade','recover','reopen'].includes(phase));
+assert.ok(['old','upgrade','recover','reopen','isolated'].includes(phase));
 const old=phase==='old', empty=kind==='empty', offline=kind==='offline'&&phase==='upgrade';
-const resources=path.join(root,old?'old':'current','resources');
+const resources=path.join(root,old?'old':phase==='isolated'?'isolated':'current','resources');
 const base=path.join(resources,'app');
 const pkg=JSON.parse(fs.readFileSync(path.join(base,'package.json'),'utf8'));
 const mainFile=path.join(base,'electron','main.cjs');
@@ -76,7 +76,7 @@ const auth={async fetch(url){
   return Response.json({fields:{templeId:{stringValue:templeId},templeName:{stringValue:'검증사'},isActive:{booleanValue:true}}});
 }};
 const fixtureAccount=uid=>({uid,templeId:uid==='other'?'other':'temple',token:'local.'+
-  Buffer.from(JSON.stringify({sub:uid,aud:'local-fixture'})).toString('base64url')+'.offline'});
+  Buffer.from(JSON.stringify({sub:uid,aud:phase==='isolated'?'local-fixture':'temple-member-manager'})).toString('base64url')+'.offline'});
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 async function exercise(win) {
   const run=code=>win.webContents.executeJavaScript(code);
@@ -106,6 +106,19 @@ async function exercise(win) {
     assert.equal((await call('getAutoSmsConfig')).enabled,true);
     assert.equal((await call('getSmsHistory')).length,2);
     report.rows=rows.length;
+  }else if(phase==='isolated'){
+    stage='independent project with identical temple ID';
+    assert.equal(await call('openTemple',fixtureAccount('staff')),true);
+    assert.equal(prompts.length,0);
+    assert.equal((await call('loadMembers')).length,0);
+    assert.equal((await call('getSmsHistory')).length,0);
+    assert.notEqual((await call('getAutoSmsConfig'))?.enabled,true);
+    assert.notEqual((await call('loadSettings')).warningDays,41);
+    await call('saveSettings',{warningDays:9});
+    await call('closeTemple');
+    assert.equal(await call('openTemple',fixtureAccount('second')),true);
+    assert.equal((await call('loadSettings')).warningDays,9);
+    await call('closeTemple');
   }else{
     const open=uid=>call('openTemple',fixtureAccount(uid));
     const folder=path.join(profile,'temples','imported');

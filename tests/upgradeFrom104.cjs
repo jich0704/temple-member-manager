@@ -20,8 +20,8 @@ const write = (file, data) => {
   fs.writeFileSync(file, data, { flag: 'wx' });
 };
 const git = (...args) => execFileSync('git', args, { cwd: root, windowsHide: true });
-function stageApp(tmp, old) {
-  const base = path.join(tmp, old ? 'old' : 'current', 'resources', 'app');
+function stageApp(tmp, old, isolated = false) {
+  const base = path.join(tmp, old ? 'old' : isolated ? 'isolated' : 'current', 'resources', 'app');
   const file = name => old ? git('show', release + ':' + name) : fs.readFileSync(path.join(root, name));
   const files = old ? git('ls-tree', '-r', '--name-only', release, 'electron').toString().trim().split(/\r?\n/)
     : fs.readdirSync(path.join(root, 'electron'), { recursive: true }).map(f => 'electron/' + f.replaceAll('\\', '/'));
@@ -31,7 +31,7 @@ function stageApp(tmp, old) {
     '/reference:System.Data.dll','/reference:System.Web.Extensions.dll','MdbReader.cs'], { cwd:path.join(base,'electron/helpers'), windowsHide:true });
   // Real main process, preload and IPC. An inert local renderer replaces cloud login and the production dashboard.
   write(path.join(base,'dist/index.html'), '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src ' + "'none'" + '">');
-  write(path.join(base,'dist/temple-project.json'), JSON.stringify('local-fixture'));
+  write(path.join(base,'dist/temple-project.json'), JSON.stringify(isolated ? 'local-fixture' : 'temple-member-manager'));
   return readJson(path.join(base, 'package.json'));
 }
 
@@ -84,7 +84,12 @@ function runTest(tmp, kind, mdb) {
   console.log(kind,'old reader kept copy bytes:',afterOld.sha===oldInput.sha);
   const plain = path.join(cwd,'offline.mdb');
   if(kind === 'offline') fs.renameSync(mdbCopy,plain);
+  // Unclaimed legacy records may only be offered to the original deployment.
+  start('isolated');
+  equal(frozen,legacy(),'a new project changed legacy data');
+  assert.ok(!fs.existsSync(imported));
   const current = start('upgrade');
+  start('isolated');
   if(kind === 'offline') fs.renameSync(plain,mdbCopy);
   assert.equal(current.name,previous.name);
   equal(frozen,legacy(),'old data changed during migration');
@@ -161,6 +166,7 @@ function main() {
     assert.equal(sha(copy),original.sha);
     const old=stageApp(tmp,true);
     const current=stageApp(tmp,false);
+    stageApp(tmp,false,true);
     assert.equal(old.version,'1.0.4');
     assert.equal(old.name,current.name);
     assert.equal(old.build.appId,current.build.appId);
