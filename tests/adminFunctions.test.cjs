@@ -107,6 +107,18 @@ function fixture(seed = { group: temple }) {
   return { call, docs, users, faults, handlers };
 }
 
+test('master list reads only current balance without mutating settings or exposing credentials', async () => {
+  const config = {solapiApiKey:'demo-only',solapiApiSecret:'fake-only',solapiSenderNumber:'00000000',balance:77};
+  const {call,docs} = fixture({group:temple,'group/config/solapiV2':config,
+    other:temple,'other/config/solapiV2':{balance:0}});
+  const before=structuredClone(docs);
+  const result=await call('listTemples');
+  assert.equal(result.temples.find(t=>t.id==='group').solapiBalance,77);
+  assert.equal(result.temples.find(t=>t.id==='other').solapiBalance,0);
+  assert.ok(!JSON.stringify(result).includes('fake-only'));
+  assert.deepEqual(before,docs);
+});
+
 test('all administrative calls require a boolean master claim and old calls stay disabled', async () => {
   const { call, handlers, docs, users } = fixture();
   for (const name of Object.keys(handlers)) {
@@ -185,9 +197,7 @@ test('legacy numbers sort as text and missing names resolve consistently during 
   const [uid] = Object.keys(users);
   assert.equal(users[uid].displayName, 'legacy');
   assert.equal(docs[uid].templeName, 'legacy');
-  assert.deepEqual(docs['group/config/solapi'], {
-    solapiApiKey: 'fixture', solapiApiSecret: 'fake', solapiSenderNumber: '', balance: 80,
-  });
+  assert.equal(docs['group/config/solapiV2'],undefined);
   assert.equal(docs['group/config/settings'].settings.unrelated, true);
 });
 

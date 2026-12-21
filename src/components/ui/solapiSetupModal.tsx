@@ -63,8 +63,10 @@ export const SolapiSetupModal = ({ isOpen, onClose, settings, onSaveSettings, on
       });
       onSuccess?.();
       onClose();
-    } catch {
-      setErrorMsg('솔라피 설정을 저장하지 못했습니다. 연결 상태를 확인해 주세요.');
+    } catch (error) {
+      setErrorMsg((error as {code?:string})?.code === 'sms-settings-changed'
+        ? '다른 PC에서 문자 설정을 변경했습니다. 창을 다시 열고 최신 설정을 확인해 주세요.'
+        : '솔라피 설정을 저장하지 못했습니다. 연결 상태를 확인해 주세요.');
     } finally {
       setIsChecking(false);
     }

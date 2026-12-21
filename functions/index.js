@@ -129,19 +129,6 @@ async function activateAccount(templeRef, ref, until) {
       || profile.deletionPending || profile.accountDeletedAt || profile.templeId !== templeRef.id) {
       throw new HttpsError('failed-precondition', '계정 등록 상태가 변경됐습니다. 목록을 새로고침해 주세요.');
     }
-    const solapiRef = templeRef.collection('config').doc('solapi');
-    if (temple.kind !== 'temple' && !(await tx.get(solapiRef)).exists) {
-      const legacyRef = templeRef.collection('config').doc('settings');
-      const legacy = (await tx.get(legacyRef)).data()?.settings;
-      if (legacy?.solapiApiKey && legacy.solapiApiSecret) {
-        tx.set(solapiRef, {
-          solapiApiKey: legacy.solapiApiKey,
-          solapiApiSecret: legacy.solapiApiSecret,
-          solapiSenderNumber: legacy.solapiSenderNumber || '',
-          balance: temple.solapiBalance ?? null,
-        });
-      }
-    }
     tx.update(ref, {
       isActive: true, creationPending: false, creationUntil: 0,
       templeName: templeLabel(temple, templeRef.id),
@@ -243,16 +230,24 @@ exports.listTemples = adminCall(async (_, temples) => {
   }
 
   const groups = snapshot.docs.filter((doc) => isTemple(doc.data()));
-  const configs = groups.length
-    ? await temples.firestore.getAll(...groups.map((doc) => doc.ref.collection('config').doc('solapi')))
-    : [];
-  const configsByTemple = new Map(configs.map((config) => [config.ref.parent.parent.id, config.data()]));
+  const configsByTemple = new Map();
+  for (const group of groups) {
+    try {
+      const config = (await group.ref.collection('config').doc('solapiV2').get()).data();
+      configsByTemple.set(group.id,config);
+    } catch {
+      // Keep other temples and account management available. Never log credential data.
+      logger.warn('문자 설정 조회 실패', { templeId: group.id });
+    }
+  }
   return {
     temples: groups.map((doc) => {
       const data = doc.data();
       const config = configsByTemple.get(doc.id);
-      const balance = config ? config.balance : data.solapiBalance;
+      const failed = !configsByTemple.has(doc.id);
+      const balance = failed ? null : config ? config.balance : data.solapiBalance;
       return {
+        ...(failed ? {solapiReadFailed:true} : {}),
         id: doc.id,
         name: templeLabel(data, doc.id),
         electronicLabel: data.features?.electronicLabel === true,

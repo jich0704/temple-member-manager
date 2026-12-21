@@ -18,7 +18,7 @@ function forDisplay(member) {
   return member;
 }
 
-module.exports = function setupMemberService(ipcMain, memberRepository, beforeChange = () => {}) {
+module.exports = function setupMemberService(ipcMain, memberRepository, beforeChange = () => {}, reader) {
   function validateTargets(targets) {
     if (!Array.isArray(targets) || !targets.length) throw new Error('선택한 회원이 없습니다.');
     const seen = new Set();
@@ -48,10 +48,14 @@ module.exports = function setupMemberService(ipcMain, memberRepository, beforeCh
     return true;
   });
 
-  ipcMain.handle('delete-members', (_event, items) => {
-    beforeChange();
+  ipcMain.handle('delete-members', (_event, items, options) => {
+    // Report a rejected write before validation separately from stale selections.
+    try { beforeChange(); }
+    catch (error) {
+      return { blocked: true, message: error.message || '잠시 후 다시 시도해 주세요.' };
+    }
     validateTargets(items);
-    return memberRepository.deleteMembers(items);
+    return memberRepository.deleteMembers(items, { summaryOnly: options?.summaryOnly === true });
   });
 
   ipcMain.handle('load-members', () => {
@@ -59,12 +63,13 @@ module.exports = function setupMemberService(ipcMain, memberRepository, beforeCh
   });
 
   ipcMain.handle('get-members-page', (_event, options) => {
-    const page = memberRepository.getMembersPage(options);
-    return { ...page, members: page.members.map(forDisplay) };
+    const display = page => ({ ...page, members: page.members.map(forDisplay) });
+    if (reader) return reader.run('getMembersPage', options).then(display);
+    return display(memberRepository.getMembersPage(options));
   });
 
   ipcMain.handle('get-location-stats', (_event, options) => {
-    return memberRepository.getLocationStats(options);
+    return reader ? reader.run('getLocationStats', options) : memberRepository.getLocationStats(options);
   });
 
   return { validateTargets };

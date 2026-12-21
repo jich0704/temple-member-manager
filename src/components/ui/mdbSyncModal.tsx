@@ -1,4 +1,4 @@
-import { AlertTriangle, Database, FolderOpen, RefreshCcw, X, Loader2, Trash2, Eye, EyeOff, Info } from 'lucide-react';
+import { AlertTriangle, Database, FolderOpen, RefreshCcw, X, Trash2, Eye, EyeOff, Info } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { Button } from './button';
 import { Input } from './input';
@@ -138,9 +138,10 @@ export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers, updateChec
       const result = await window.api.syncMdbNow(config);
       if (!session || window.api.sessionId() !== session) return;
       if (result.ok) {
-        setSavedPath(config.filePath || '');
-        setConfig(prev => ({ ...prev, hasPassword: Boolean(prev.password || prev.hasPassword), password: '' }));
-        setMessage(result.warning || `동기화 완료 ${result.rowCount?.toLocaleString() || 0}건`);
+        setSavedPath(result.config?.filePath || config.filePath || '');
+        setConfig({ ...(result.config ?? { ...config, hasPassword: Boolean(config.password || config.hasPassword) }), password: '' });
+        const duration = result.elapsedMs == null ? '' : ` · ${(result.elapsedMs / 1000).toFixed(1)}초`;
+        setMessage(result.warning || `동기화 완료 ${result.rowCount?.toLocaleString() || 0}건${duration}`);
         await onSynced();
       } else {
         setMessage(result.error || '동기화에 실패했습니다.');
@@ -183,10 +184,11 @@ export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers, updateChec
       : 'border-emerald-200 bg-emerald-50 text-emerald-700';
 
   const isInitialSetup = !hasMembers || !savedPath || savedPath !== config.filePath;
+  const showInitialProgress = isInitialSetup && isBusy && status.state === 'syncing';
   const disabled = isBusy || loading || !hasMdbApi || status.state === 'syncing' || updateCheck.checking;
 
   return (
-    <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-[220] flex items-center justify-center p-4">
+    <div className="fixed inset-0 bg-black/40 z-[220] flex items-center justify-center p-4">
       <div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl max-h-[calc(100vh-2rem)] overflow-y-auto">
         <div className="px-6 py-4 border-b flex items-center justify-between bg-slate-50 rounded-t-2xl">
           <div className="flex items-center gap-2">
@@ -246,18 +248,18 @@ export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers, updateChec
               MDB 수정 보정이 끝날 때까지 문자 발송을 보류합니다.
             </div>
           )}
-          {status.state !== 'idle' && (!updateCheck.pending || isBusy || status.message !== updateCheck.result?.message) && (
+          {status.state !== 'idle' && !showInitialProgress && (!updateCheck.pending || isBusy || status.message !== updateCheck.result?.message) && (
             <div className={`border rounded-lg px-4 py-3 flex items-start gap-3 ${statusTone}`}>
-              {status.state === 'error' ? <AlertTriangle className="w-5 h-5 mt-0.5" /> : <Loader2 className="w-5 h-5 mt-0.5 animate-spin" />}
+              {status.state === 'error' ? <AlertTriangle className="w-5 h-5 mt-0.5" /> : <RefreshCcw className="w-5 h-5 mt-0.5" />}
               <div className="text-sm">
                 <div className="font-semibold">{status.message}</div>
               </div>
             </div>
           )}
 
-          {isBusy && isInitialSetup ? (
+          {showInitialProgress ? (
             <div className="py-12 flex flex-col items-center justify-center space-y-4">
-              <Loader2 className="w-12 h-12 text-slate-800 animate-spin" />
+              <Database className="w-12 h-12 text-slate-800" />
               <div className="text-lg font-bold text-slate-700">{status.message || 'MDB 전체 데이터 동기화 중...'}</div>
               <div className="text-sm text-slate-500">데이터 양에 따라 시간이 다소 소요될 수 있습니다.</div>
             </div>
@@ -281,6 +283,7 @@ export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers, updateChec
                   <div className="relative">
                     <Input
                       type={showPassword ? 'text' : 'password'}
+                      disabled={disabled}
                       value={config.password || ''}
                       placeholder={config.hasPassword ? '저장된 비밀번호 사용' : 'MDB 파일의 비밀번호 (없는 경우 비워둠)'}
                       onChange={(event) => setConfig((prev) => ({ ...prev, password: event.target.value }))}
@@ -290,6 +293,7 @@ export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers, updateChec
                       type="button"
                       className="absolute inset-y-0 right-0 flex items-center pr-3 text-slate-400 hover:text-slate-600"
                       onClick={() => setShowPassword(!showPassword)}
+                      disabled={disabled}
                     >
                       {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                     </button>
@@ -305,6 +309,7 @@ export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers, updateChec
                     <label className="flex items-center gap-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">
                       <input
                         type="checkbox"
+                        disabled={disabled}
                         checked={Boolean(config.enabled)}
                         onChange={(event) => setConfig((prev) => ({ ...prev, enabled: event.target.checked }))}
                         className="h-4 w-4"
@@ -316,6 +321,7 @@ export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers, updateChec
                       <Input
                         type="number"
                         min={3}
+                        disabled={disabled}
                         value={config.pollIntervalSeconds || 10}
                         onChange={(event) => setConfig((prev) => ({ ...prev, pollIntervalSeconds: Number(event.target.value) }))}
                       />
@@ -325,6 +331,7 @@ export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers, updateChec
                       <Input
                         type="number"
                         min={30}
+                        disabled={disabled}
                         value={config.updateScanIntervalSeconds || 300}
                         onChange={(event) => setConfig((prev) => ({ ...prev, updateScanIntervalSeconds: Number(event.target.value) }))}
                       />
@@ -342,7 +349,7 @@ export const MdbSyncModal = ({ isOpen, onClose, onSynced, hasMembers, updateChec
           )}
         </div>
 
-        {(!isBusy || !isInitialSetup) && (
+        {!showInitialProgress && (
           <div className="px-6 py-4 bg-slate-50 border-t flex flex-wrap justify-between items-center gap-2">
             {!isInitialSetup ? (
               <Button variant="ghost" onClick={handleClearData} disabled={disabled} className="text-red-500 hover:text-red-600 hover:bg-red-50 gap-2 font-medium">

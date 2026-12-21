@@ -55,6 +55,7 @@ export interface MdbConnectionResult {
 }
 
 export interface MdbSyncResult {
+  config?: MdbSyncConfig;
   warning?: string;
   ok: boolean;
   rowCount?: number;
@@ -79,6 +80,8 @@ declare global {
     api: {
       electronicLabelEnabled: () => Promise<boolean>;
       refreshLabelAccess: (token: string | null) => Promise<boolean>;
+      replyPcCheck: (checkId: string) => Promise<boolean>;
+      refreshSmsToken: (token: string) => Promise<void>;
       labelConfig: () => Promise<LabelConnection>;
       getLabelDesign: () => Promise<import('./types/label').LabelDesign | null>;
       saveLabelDesign: (design: import('./types/label').LabelDesign, template: LabelConfig) => Promise<void>;
@@ -91,10 +94,12 @@ declare global {
       resetLabelReceiver: () => Promise<LabelConnection>;
       stopLabelQueue: () => Promise<void>;
       sessionId: () => string | undefined;
+      onSummaryClose: (finish: () => Promise<void>) => () => void;
       openTemple: (account: { uid: string; templeId?: string; token?: string; local?: boolean }) => Promise<boolean>;
       closeTemple: () => Promise<void>;
       addMembers: (data: Member[] | { data: Member[]; mode: 'append' }) => Promise<void>;
-      deleteMembers: (data: Member[]) => Promise<Member[]>;
+      deleteMembers: (data: Member[], options?: { summaryOnly: boolean }) =>
+        Promise<Member[] | { blocked: false; deleted: number } | { blocked: true; message: string }>;
       loadMembers: () => Promise<Member[]>;
       getLabelsPageState: (memberIds: number[]) => Promise<LabelItem[]>;
       listLabelBindings: () => Promise<LabelItem[]>;
@@ -131,6 +136,9 @@ declare global {
       onHistoryWriteFailed: (callback: () => void) => () => void;
       clearSmsHistory: () => Promise<boolean>;
       getAutoSmsConfig: () => Promise<import('./components/ui/autoSmsSettingsModal').AutoSmsConfig | null>;
+      autoSmsPc: () => Promise<import('./components/ui/autoSmsSettingsModal').SmsPc | null>;
+      pauseAutoSms: () => Promise<boolean>;
+      restoreAutoSmsPc: (state: {epoch:string;head:string}) => Promise<import('./components/ui/autoSmsSettingsModal').SmsPc>;
       saveAutoSmsConfig: (config: import('./components/ui/autoSmsSettingsModal').AutoSmsConfig) => Promise<boolean>;
       selectMdbFile: () => Promise<MdbSyncConfig | null>;
       getMdbConfig: () => Promise<MdbSyncConfig>;

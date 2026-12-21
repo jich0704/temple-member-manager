@@ -297,6 +297,8 @@ Dropbox용 설치 파일과 업데이트 정보는 배포 담당자가 업로드
 
 ## 2. 새 버전 배포 방법 (Git 푸시와 동시에 버전 업 + 자동 배포)
 
+Dropbox 운영 배포는 [고객사별 Firebase 규칙 및 앱 배포](docs/SITE_RELEASE.md) 참고. 아래 GitHub Releases 태그 배포와 별도 경로이며, 고객사별 자동 원복은 production 워크플로에서 실행됩니다.
+
 `.github/workflows/release.yml` (GitHub Actions)과 `package.json`의 `release` 스크립트가 세팅되어 있어, **명령어 한 줄**로 버전 증가부터 Git 푸시, `.exe` 빌드 및 GitHub Releases 등록까지 자동으로 처리할 수 있습니다.
 
 ### 방법 A (추천): 명령어 한 줄로 버전 업 + Git 푸시 + 자동 빌드 배포 (`npm run release`)
@@ -372,8 +374,9 @@ PC에만 저장된 솔라피 설정은 로그인 후 사찰 문자 서비스 연
 자동 문자는 앱에 로그인한 사찰의 솔라피 설정으로 발송됩니다.
 기존 사찰은 이름이 같아도 개별 항목으로 유지됩니다.
 
-새 계정 관리 기능을 적용하려면 Firestore 규칙과 Cloud Functions를 먼저 배포한 뒤
-새 데스크톱 앱을 배포합니다.
+기본 구성은 Firebase Authentication과 Firestore를 사용하는 Spark 방식입니다.
+새 프로젝트는 Spark용 규칙을 먼저 적용한 뒤 데스크톱 앱을 배포합니다.
+기존 Functions 방식은 `VITE_SPARK_ACCOUNTS=false`와 `firebase.legacy.json`을 함께 사용합니다.
 
 ## 1. Firebase 콘솔 최초 설정
 
@@ -389,8 +392,8 @@ PC에만 저장된 솔라피 설정은 로그인 후 사찰 문자 서비스 연
 
 ## 2. Firestore 보안 규칙 배포
 
-저장소의 [firebase.json](firebase.json)과 [firestore.rules](firestore.rules)을
-Firebase CLI로 배포합니다. 기존의 모든 하위 경로 쓰기를 허용하는 단순 규칙을 사용하면
+기본 [firebase.json](firebase.json)과 설치용 [firebase.spark.json](firebase.spark.json)은
+모두 [firestore.spark.rules](firestore.spark.rules)을 사용합니다. 기존의 모든 하위 경로 쓰기를 허용하는 단순 규칙을 사용하면
 안 됩니다.
 
 ```bash
@@ -399,7 +402,7 @@ npx firebase-tools use --add
 npm run firebase:deploy-rules
 ```
 
-배포된 규칙은 사찰이 자기 `temples/{uid}` 경로만 읽게 하며, `loginId`,
+일반 계정은 본인 프로필과 소속 사찰의 허용된 데이터에 접근할 수 있고, `loginId`,
 `templeName`, `isActive` 같은 승인 필드는 앱에서 변경하지 못하게 막습니다. 계정이
 비활성화되면 남아 있는 인증 토큰으로도 하위 운영 데이터에 접근할 수 없습니다.
 

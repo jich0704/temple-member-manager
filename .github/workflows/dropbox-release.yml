@@ -64,7 +64,7 @@ jobs:
           VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
         run: |
           missing=""
-          for key in DROPBOX_APP_KEY DROPBOX_REFRESH_TOKEN VITE_FIREBASE_API_KEY VITE_FIREBASE_AUTH_DOMAIN VITE_FIREBASE_PROJECT_ID VITE_FIREBASE_STORAGE_BUCKET VITE_FIREBASE_MESSAGING_SENDER_ID VITE_FIREBASE_APP_ID; do
+          for key in DROPBOX_APP_KEY DROPBOX_REFRESH_TOKEN; do
             if [ -z "${!key}" ]; then
               missing="$missing $key"
             fi
@@ -75,93 +75,17 @@ jobs:
           fi
           node scripts/release-sites.mjs --plan
 
-  release-win:
-    name: Windows (.exe) 빌드 및 Dropbox 배포
-    needs: [guard]
-    if: github.event_name == 'push' || inputs.platform == 'win' || inputs.platform == 'both'
-    runs-on: windows-latest
+  release:
+    needs: guard
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
         deployment: ${{ fromJSON(needs.guard.outputs.targets) }}
-    steps:
-      - name: 저장소 체크아웃
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Node.js 22 설정
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: 'npm'
-
-      - name: 의존성 설치
-        run: npm ci
-
-      - name: 배포·회원·발송 회귀 검사
-        run: node --test tests/updateManifest.test.cjs tests/firebaseSetup.test.cjs tests/releaseSites.test.cjs tests/sms.test.cjs tests/mdbSession.test.cjs tests/labelDelivery.test.cjs tests/memberData.test.cjs tests/labels.test.cjs
-
-      - name: Windows 빌드 · Dropbox 업로드 · 검증
-        env:
-          CI: 'true'
-          DEPLOYMENT_ID: ${{ matrix.deployment }}
-          FIREBASE_SITES_JSON: ${{ secrets.FIREBASE_SITES_JSON }}
-          DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
-          DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
-          DROPBOX_DEPLOY_FOLDER: ${{ secrets.DROPBOX_DEPLOY_FOLDER }}
-          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
-          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
-          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
-          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
-          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
-          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
-          VITE_ENABLE_LOCAL_AUTH_BYPASS: 'false'
-        run: node scripts/release-sites.mjs --win
-
-  release-mac:
-    name: macOS (.dmg / .zip) 빌드 및 Dropbox 배포
-    needs: [guard, release-win]
-    # release-win 완료 후 순차 실행하여 dropbox-latest.json 동시 덮어쓰기 충돌을 원천 차단
-    if: >
-      always() &&
-      !cancelled() &&
-      needs.guard.result == 'success' &&
-      (needs.release-win.result == 'success' || needs.release-win.result == 'skipped') &&
-      (github.event_name == 'push' || inputs.platform == 'mac' || inputs.platform == 'both')
-    runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        deployment: ${{ fromJSON(needs.guard.outputs.targets) }}
-    steps:
-      - name: 저장소 체크아웃
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Node.js 22 설정
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: 'npm'
-
-      - name: 의존성 설치
-        run: npm ci
-
-      - name: macOS 빌드 · Dropbox 업로드 · 검증
-        env:
-          CI: 'true'
-          DEPLOYMENT_ID: ${{ matrix.deployment }}
-          FIREBASE_SITES_JSON: ${{ secrets.FIREBASE_SITES_JSON }}
-          DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
-          DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
-          DROPBOX_DEPLOY_FOLDER: ${{ secrets.DROPBOX_DEPLOY_FOLDER }}
-          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
-          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
-          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
-          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
-          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
-          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
-          VITE_ENABLE_LOCAL_AUTH_BYPASS: 'false'
-        run: node scripts/release-sites.mjs --mac
+    uses: ./.github/workflows/site-release.yml
+    secrets: inherit
+    with:
+      deployment: ${{ matrix.deployment }}
+      platform: ${{ inputs.platform || 'both' }}

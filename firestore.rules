@@ -38,12 +38,94 @@ service cloud.firestore {
           'locationStats'
         ]);
 
+      // The random installation code is never listed or exposed in a shared profile.
+      function smsAdmin() {
+        return request.auth != null && request.auth.token.get('masterAdmin', false) == true;
+      }
+      function smsMember() {
+        return request.auth != null && isActiveTempleMember(templeId);
+      }
+      function smsDevice() {
+        return get(/databases/$(database)/documents/temples/$(templeId)/config/smsOwner).data.device;
+      }
+      function smsState() {
+        let device = smsDevice();
+        return get(/databases/$(database)/documents/temples/$(templeId)/smsNodes/$(device)).data;
+      }
+      match /config/smsOwner {
+        allow get: if smsAdmin();
+        allow create, update: if smsAdmin() && request.resource.data.device.matches('[a-f0-9]{32}')
+          && request.resource.data.name is string && request.resource.data.epoch is string;
+      }
+      match /smsNodes/{device} {
+        allow get: if smsAdmin() || (smsMember() && smsDevice() == device);
+        allow create, delete: if smsAdmin();
+        allow update: if smsAdmin() || (smsMember() && smsDevice() == device
+          && changesOnly(['head','previous','older','stage','trash','manifest'])
+          && request.resource.data.manifest is string && request.resource.data.manifest.size() < 8192
+          && ((request.resource.data.stage.matches('[a-f0-9]{32}')
+            && request.resource.data.trash == '' && changesOnly(['stage','manifest','trash']))
+          || (resource.data.stage != '' && request.resource.data.stage == ''
+            && request.resource.data.head == resource.data.stage
+            && request.resource.data.previous == resource.data.head
+            && request.resource.data.older == resource.data.previous
+            && request.resource.data.trash == resource.data.older)));
+      }
+      match /smsBlobs/{version}/parts/{part} {
+        allow get: if smsMember() && version in [smsState().head, smsState().previous, smsState().older, smsState().stage];
+        allow create: if smsMember() && version == smsState().stage
+          && part.matches('[0-9]{1,3}') && request.resource.data.keys().hasOnly(['payload'])
+          && request.resource.data.payload is bytes && request.resource.data.payload.size() <= 716800;
+        allow delete: if smsMember() && version in [smsState().trash,smsState().stage];
+      }
+
       match /config/settings {
         allow read, write: if isActiveTempleOwner(templeId);
       }
 
-      match /config/solapi {
-        allow read, create, update: if request.auth != null && isActiveTempleMember(templeId);
+      function smsConfigAccess() {
+        return smsMember();
+      }
+      match /config/pcCheck {
+        allow get: if smsAdmin() || smsMember();
+        allow create, update: if smsAdmin()
+          && request.resource.data.keys().hasOnly(['id','at'])
+          && request.resource.data.id.matches('[a-f0-9]{32}')
+          && request.resource.data.at == request.time
+          && (resource == null || (resource.data.id != request.resource.data.id
+            && resource.data.at + duration.value(10, 's') <= request.time));
+      }
+      function currentCheck(id) {
+        let check = get(/databases/$(database)/documents/temples/$(templeId)/config/pcCheck).data;
+        return id == check.id && request.time < check.at + duration.value(10, 's');
+      }
+      function validPresence(next) {
+        // Only login establishes a session. Delayed replies and logout must belong to it.
+        return (next.online && !('checkId' in next)) ||
+          (resource != null && resource.data.online && resource.data.uid == request.auth.uid
+            && resource.data.get('session', '') == next.session
+            && ((!next.online && !('checkId' in next)) ||
+              (next.online && next.checkId != resource.data.get('checkId', '')
+                && currentCheck(next.checkId))));
+      }
+      match /pcStatus/{pc} {
+        allow read: if smsAdmin();
+        allow create, update: if smsMember() && pc.matches('[a-f0-9]{64}')
+          && request.resource.data.keys().hasOnly(['name','uid','version','online','seen','checkId','session'])
+          && request.resource.data.session.matches('[a-f0-9]{32}')
+          && validPresence(request.resource.data)
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.online is bool
+          && request.resource.data.name is string && request.resource.data.name.size() <= 64
+          && request.resource.data.version is string && request.resource.data.version.size() <= 48
+          && request.resource.data.seen == request.time;
+      }
+
+      match /config/solapiV2 {
+        allow get: if smsConfigAccess();
+        allow create: if smsMember() && request.resource.data.keys().hasOnly(['solapiApiKey','solapiApiSecret','solapiSenderNumber','balance']);
+        allow update: if smsMember()
+          && changesOnly(['solapiApiKey','solapiApiSecret','solapiSenderNumber','balance']);
       }
 
       match /sms_history/{historyId} {

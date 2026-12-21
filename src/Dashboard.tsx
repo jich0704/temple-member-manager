@@ -1,4 +1,8 @@
 import { useState, useMemo, useEffect, useRef, type CSSProperties } from 'react';
+import { onIdTokenChanged } from 'firebase/auth';
+import { auth, db, sparkAccounts } from './service/firebaseConfig';
+import { createTempleSummary } from './service/templeSummary';
+import { watchPcChecks } from './service/pcCheck';
 import Header from './components/header';
 import MemberTable from './components/memberTable';
 import { LabelEditor } from './components/ui/labelEditor';
@@ -17,7 +21,6 @@ import type { Member, Settings } from './types/member';
 import { Button } from './components/ui/button';
 import {
   getSolapiSettings,
-  initializeLegacyTempleSolapi,
   loadCloudSettings,
   saveCloudSettings,
   syncTempleSummary,
@@ -46,8 +49,16 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
   const [sortKey, setSortKey] = useState('신도번호');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchResetId, setSearchResetId] = useState(0);
+  function selectCard(location: string, filter: FilterType) {
+    setActiveLocation(location);
+    setActiveFilter(filter);
+    setSearchResetId(id => id + 1);
+    setSearchQuery('');
+    setPage(1);
+  }
 
-  const { members, memberRevision, totalCount, totalPages, isLoading, locationStats, handleUpload, handleDeleteMembers, refreshAll, settings: deviceSettings, handleUpdateSettings, handleExportExcel } = useMembers(
+  const { members, memberRevision, totalCount, totalPages, isLoading, pageFailed, retryMembers, locationStats, handleUpload, handleDeleteMembers, refreshAll, settings: deviceSettings, handleUpdateSettings, handleExportExcel } = useMembers(
     activeLocation, activeFilter, page, limit, sortKey, sortDir, searchQuery
   );
   
@@ -65,14 +76,34 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
   const [modalState, setModalState] = useState<{ isOpen: boolean; title: string; message: string; isAlert: boolean; onConfirm: () => void } | null>(null);
   const [localBalance, setLocalBalance] = useState<number | null>(null);
   const [templeSolapi, setTempleSolapi] = useState<TempleSolapi | null>(null);
+  const [smsSetupFailed, setSmsSetupFailed] = useState(false);
+  const [smsAttempt, setSmsAttempt] = useState(0);
   const [balanceRefresh, setBalanceRefresh] = useState(0);
   const templeId = account?.templeId;
+  useEffect(() => {
+    if (!db || !templeId || !account?.uid || account.isLocalMode || account.isMasterAdmin || !window.api?.replyPcCheck) return;
+    return watchPcChecks(db, templeId, window.api.replyPcCheck);
+  }, [templeId, account?.uid, account?.isLocalMode, account?.isMasterAdmin]);
+  useEffect(() => {
+    if (!auth || !templeId || !window.api?.refreshSmsToken) return;
+    let cancelled = false;
+    const stop = onIdTokenChanged(auth, async user => {
+      if (!user || user.uid !== account?.uid) return;
+      try {
+        const token = await user.getIdToken();
+        if (!cancelled) await window.api.refreshSmsToken(token);
+      } catch { /* Expired tokens cannot authorize a send. */ }
+    });
+    return () => { cancelled = true; stop(); };
+  }, [account?.uid, templeId]);
   const { solapiApiKey, solapiApiSecret, solapiSenderNumber } = getSolapiSettings(
-    templeId ? templeSolapi ?? undefined : deviceSettings
+    account?.offline ? undefined : templeId ? templeSolapi ?? undefined : deviceSettings
   );
   const settings = useMemo(() => ({
     ...deviceSettings, solapiApiKey, solapiApiSecret, solapiSenderNumber,
   }), [deviceSettings, solapiApiKey, solapiApiSecret, solapiSenderNumber]);
+  const sharedBalance = useRef(templeSolapi?.balance);
+  useEffect(() => { sharedBalance.current = templeSolapi?.balance; }, [templeSolapi]);
   const solapiBalance = templeId ? templeSolapi?.balance ?? null : localBalance;
 
   useEffect(() => {
@@ -80,9 +111,11 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
   }, [page, totalPages]);
 
   useEffect(() => {
-    if (!templeId) return;
-    return watchTempleSolapi(templeId, setTempleSolapi);
-  }, [templeId]);
+    setTempleSolapi(null);
+    setSmsSetupFailed(false);
+    if (!templeId || account?.offline) return;
+    return watchTempleSolapi(templeId, setTempleSolapi, () => setSmsSetupFailed(true));
+  }, [templeId, account?.uid, account?.offline, smsAttempt]);
 
   useEffect(() => {
     if (!account?.uid || !templeId) return;
@@ -92,11 +125,10 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
       loadCloudSettings(account.uid),
     ]).then(([localSaved, cloudData]) => {
       if (cancelled || !cloudData?.settings) return;
-      const { solapiApiKey, solapiApiSecret, solapiSenderNumber, ...preferences } = cloudData.settings;
-      if (account.uid === templeId) {
-        void initializeLegacyTempleSolapi(templeId, { solapiApiKey, solapiApiSecret, solapiSenderNumber })
-          .catch((error) => console.warn('[Firebase] 사찰 솔라피 설정 이전 실패:', error));
-      }
+      const preferences = { ...cloudData.settings };
+      delete preferences.solapiApiKey;
+      delete preferences.solapiApiSecret;
+      delete preferences.solapiSenderNumber;
       return handleUpdateSettings({ ...deviceSettings, ...preferences, ...localSaved });
     }).catch((error) => console.warn('[Firebase] 설정 적용 실패:', error));
     return () => { cancelled = true; };
@@ -114,48 +146,60 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
     delete preferences.solapiApiSecret;
     delete preferences.solapiSenderNumber;
     await handleUpdateSettings({ ...preferences, ...getSolapiSettings(deviceSettings) });
-    await saveCloudSettings(account.uid, { settings: preferences });
+    if (!account.offline) await saveCloudSettings(account.uid, { settings: preferences });
   };
 
   const handleSaveSolapi = async (newSettings: Settings) => {
+    if (account?.offline) throw new Error('인터넷 연결 후 문자 설정을 저장해 주세요.');
     if (templeId) {
-      await saveTempleSolapi(templeId, newSettings);
+      await saveTempleSolapi(templeId, newSettings, templeSolapi);
       setBalanceRefresh((value) => value + 1);
     } else {
       await handleUpdateSettings(newSettings);
     }
   };
 
+  const summary = useRef<ReturnType<typeof createTempleSummary> | null>(null);
+  const summaryUid = account?.isMasterAdmin || account?.isLocalMode ? undefined : account?.uid;
+  const initialSummary = account?.initialSummary;
   useEffect(() => {
-    if (!account?.uid || account.isLocalMode || account.isMasterAdmin) return;
-    if (Object.keys(locationStats || {}).length === 0) return;
-    window.api?.getAppVersion?.().catch(() => '1.0.0').then((ver) => {
-      void syncTempleSummary(account.uid, { appVersion: ver || '1.0.0', locationStats });
+    if (!summaryUid || !window.api) return;
+    const session = window.api.sessionId();
+    const active = () => auth?.currentUser?.uid === summaryUid && session === window.api.sessionId();
+    const queue = createTempleSummary(initialSummary, async patch => {
+      if (active()) await syncTempleSummary(summaryUid, patch);
+    }, message => {
+      if (active()) void logTempleError(summaryUid, 'MDB_SYNC', message);
     });
-  }, [account?.uid, account?.isLocalMode, account?.isMasterAdmin, locationStats]);
-
-  // MDB 동기화 상태 및 오류 이력 클라우드 기록
-  useEffect(() => {
-    if (!account?.uid || account.isLocalMode || account.isMasterAdmin || !window.api?.onMdbSyncStatus) return;
-    const unsubscribe = window.api.onMdbSyncStatus((status) => {
-      syncTempleSummary(account.uid, {
-        mdbStatus: {
-          state: status.state,
-          lastSyncAt: status.syncedAt,
-          rowCount: status.rowCount,
-          lastError: status.error || '',
-        },
-      });
-      if (status.state === 'error' && status.message) {
-        logTempleError(account.uid, 'MDB_SYNC', status.message, {
-          error: status.error,
-        });
+    summary.current = queue;
+    const stopClosing = window.api.onSummaryClose?.(queue.finish);
+    let receivedStatus = false;
+    const stop = window.api.onMdbSyncStatus(status => {
+      receivedStatus = true;
+      queue.status(status);
+    });
+    // Reconcile from the local DB after closing a session before its next flush.
+    void window.api.getMdbSyncStatus().then(status => {
+      if (!receivedStatus && (status.syncedAt || status.state === 'error' || initialSummary?.mdbStatus)) {
+        queue.status(status);
       }
-    });
+    }).catch(() => {});
+    void window.api.getAppVersion().then(queue.version).catch(() => {});
     return () => {
-      if (unsubscribe) unsubscribe();
+      stop();
+      stopClosing?.();
+      queue.dispose();
+      summary.current = null;
     };
-  }, [account?.uid, account?.isLocalMode, account?.isMasterAdmin]);
+  }, [summaryUid, initialSummary]);
+
+  useEffect(() => {
+    summary.current?.setOnline(!account?.offline);
+  }, [summaryUid, initialSummary, account?.offline]);
+
+  useEffect(() => {
+    summary.current?.stats(locationStats);
+  }, [summaryUid, initialSummary, locationStats]);
 
   useEffect(() => {
     const credentials = { solapiApiKey, solapiApiSecret, solapiSenderNumber };
@@ -182,7 +226,7 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
           : Number(data);
         if (!Number.isFinite(balance)) return;
         if (templeId) {
-          await saveTempleSolapiBalance(templeId, { solapiApiKey, solapiApiSecret, solapiSenderNumber }, balance);
+          await saveTempleSolapiBalance(templeId, { solapiApiKey, solapiApiSecret, solapiSenderNumber }, balance, sharedBalance.current);
         } else {
           setLocalBalance(balance);
         }
@@ -193,7 +237,9 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
       }
     };
     void refreshBalance();
-    const timer = window.setInterval(refreshBalance, 60_000);
+    // Each cloud balance check also verifies account and temple on the server.
+    // Saving settings and successful manual sends still trigger immediate refreshes.
+    const timer = window.setInterval(refreshBalance, sparkAccounts && templeId ? 30 * 60_000 : 60_000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -382,10 +428,7 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
     setSmsTargets([]);
     setIsSendModalOpen(false);
     setModalState(null);
-    setSearchQuery('');
-    setActiveFilter('전체');
-    setActiveLocation('전체');
-    setPage(1);
+    selectCard('전체', '전체');
     locationInitialized.current = false;
     await refreshAll({ restored: true });
   };
@@ -418,6 +461,13 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
               </>}
             </div>
           )}
+          {account?.offline && <div role="status" className="mb-3 rounded-lg bg-amber-50 px-4 py-2 text-sm text-amber-900">
+            오프라인 · 명단과 MDB 작업은 이 PC에 저장됩니다. 문자 발송은 연결 및 권한 확인 후 재개됩니다.
+          </div>}
+          {smsSetupFailed && <div role="alert" className="mb-2 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+            문자 설정을 확인하지 못해 이 PC의 발송을 보류했습니다.
+            <button className="ml-3 underline" onClick={() => setSmsAttempt(n => n + 1)}>다시 확인</button>
+          </div>}
           <Header
             onOpenLabels={labelsEnabled ? () => setLabelView('list') : undefined}
             settings={settings}
@@ -433,7 +483,11 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
             onExportExcel={handleExportExcel}
             locations={locations}
             account={account}
-            onLogout={onLogout}
+            onLogout={onLogout && (async () => {
+              const queue = summary.current;
+              await queue?.finish();
+              if (summary.current === queue) onLogout();
+            })}
           />
         </div>
 
@@ -487,28 +541,28 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
                         className={`font-bold text-[15px] mb-2 whitespace-normal break-words border-b pb-1.5 cursor-pointer hover:opacity-80 ${
                           isSelected ? 'border-blue-200 text-blue-900' : 'border-slate-100 text-slate-800'
                         }`}
-                        onClick={() => { setActiveLocation(loc); setActiveFilter('전체'); setSearchQuery(''); setPage(1); }}
+                        onClick={() => { selectCard(loc, '전체'); }}
                       >
                         {loc}
                       </h3>
                       <div className="flex flex-wrap gap-1.5 text-[11px]">
-                        <button className={getBadgeClass('전체')} onClick={() => { setActiveLocation(loc); setActiveFilter('전체'); setSearchQuery(''); setPage(1); }}>
+                        <button className={getBadgeClass('전체')} onClick={() => { selectCard(loc, '전체'); }}>
                           <span className="font-medium opacity-80">총인원</span>
                           <span className="font-bold text-[12px]">{stat.total.toLocaleString()}</span>
                         </button>
-                        <button className={getBadgeClass('사용중')} onClick={() => { setActiveLocation(loc); setActiveFilter('사용중'); setSearchQuery(''); setPage(1); }}>
+                        <button className={getBadgeClass('사용중')} onClick={() => { selectCard(loc, '사용중'); }}>
                           <span className="font-medium opacity-80">사용중</span>
                           <span className="font-bold text-[12px]">{stat.active.toLocaleString()}</span>
                         </button>
-                        <button className={getBadgeClass('한달전')} onClick={() => { setActiveLocation(loc); setActiveFilter('한달전'); setSearchQuery(''); setPage(1); }}>
+                        <button className={getBadgeClass('한달전')} onClick={() => { selectCard(loc, '한달전'); }}>
                           <span className="font-medium opacity-80">1달전</span>
                           <span className="font-bold text-[12px]">{stat.oneMonth.toLocaleString()}</span>
                         </button>
-                        <button className={getBadgeClass('2주전')} onClick={() => { setActiveLocation(loc); setActiveFilter('2주전'); setSearchQuery(''); setPage(1); }}>
+                        <button className={getBadgeClass('2주전')} onClick={() => { selectCard(loc, '2주전'); }}>
                           <span className="font-medium opacity-80">2주전</span>
                           <span className="font-bold text-[12px]">{stat.twoWeeks.toLocaleString()}</span>
                         </button>
-                        <button className={getBadgeClass('종료')} onClick={() => { setActiveLocation(loc); setActiveFilter('종료'); setSearchQuery(''); setPage(1); }}>
+                        <button className={getBadgeClass('종료')} onClick={() => { selectCard(loc, '종료'); }}>
                           <span className="font-medium opacity-80">만료</span>
                           <span className="font-bold text-[12px]">{stat.expired.toLocaleString()}</span>
                         </button>
@@ -533,8 +587,11 @@ const Dashboard = ({ account, onLogout }: DashboardProps) => {
               currentPage={page}
               itemsPerPage={limit}
               isLoading={isLoading}
+              pageFailed={pageFailed}
+              onRetry={retryMembers}
               sortConfig={{ key: sortKey, direction: sortDir }}
               searchQuery={searchQuery}
+              searchResetId={searchResetId}
               filterResetKey={`${activeLocation}|${activeFilter}|${searchQuery}|${memberRevision}`}
               onPageChange={(p) => { setPage(p); }}
               onItemsPerPageChange={(l) => { setLimit(l); setPage(1); }}

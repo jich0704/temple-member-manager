@@ -1,8 +1,5 @@
 {
-  "functions": {
-    "source": "functions"
-  },
   "firestore": {
-    "rules": "firestore.rules"
+    "rules": "firestore.spark.rules"
   }
 }

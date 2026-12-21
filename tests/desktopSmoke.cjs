@@ -70,12 +70,45 @@ async function smoke() {
   });
   ipcMain.handle('get-app-version', () => 'test');
   let failLabelRead = false;
+  let simulateBusy = false;
+  let failNextStats = false;
+  let failNextPage = false;
+  let holdNextPage;
+  let cancelPicker;
   const close = registerTempleSessions({
     root, ipcMain, initialize: initializeStorage,
     mount(ipc, dir) {
       return mountTemple({
         ...ipc,
         handle(channel, handler) {
+          if (channel === 'select-mdb-file') {
+            return ipc.handle(channel, () => new Promise(resolve => { cancelPicker = () => resolve(null); }));
+          }
+          if (channel === 'get-members-page') {
+            return ipc.handle(channel, (...args) => {
+              if (holdNextPage) {
+                const hold = holdNextPage;
+                holdNextPage = undefined;
+                return Promise.resolve(handler(...args)).then(hold);
+              }
+              if (!failNextPage) return handler(...args);
+              failNextPage = false;
+              throw new Error('Simulated page failure');
+            });
+          }
+          if (channel === 'get-location-stats') {
+            return ipc.handle(channel, (...args) => {
+              if (!failNextStats) return handler(...args);
+              failNextStats = false;
+              throw new Error('Simulated statistics failure');
+            });
+          }
+          if (channel === 'delete-members') {
+            return ipc.handle(channel, (...args) => {
+              if (!simulateBusy) return handler(...args);
+              return { blocked: true, message: 'MDB 동기화가 끝난 뒤 회원을 변경해 주세요.' };
+            });
+          }
           ipc.handle(channel, channel !== 'get-labels-page-state' ? handler : (...args) => {
             if (failLabelRead) {
               failLabelRead = false;
@@ -196,6 +229,13 @@ async function smoke() {
     await clickButton('MDB 연동');
     await waitForText('update-backups/mdb-participant-v1');
     await waitForText('별도로 보관했습니다');
+    await waitFor('div.fixed input[type=number]:enabled');
+    await clickButton('선택');
+    await waitFor('div.fixed input[type=number]:disabled');
+    assert.equal(await run('document.querySelectorAll("div.fixed input:not([readonly]):enabled").length'), 0);
+    cancelPicker();
+    await waitFor('div.fixed input[type=number]:enabled');
+    console.log('PASS desktop: MDB edits locked while picker is open, unlocked on cancel');
     await run('document.querySelector("div.fixed button svg.lucide-x").closest("button").click()');
     await logout();
     await login(tenant);
@@ -392,10 +432,115 @@ async function smoke() {
     await clickButton('선택 삭제');
     await waitForText('선택한 1명의 회원을 삭제하시겠습니까?');
     await clickButton('취소');
+    simulateBusy = true;
+    await run('window.savedAlert=window.alert; window.alert=message=>{window.busyAlert=message}; true');
+    await clickButton('선택 삭제');
+    await clickButton('확인');
+    await new Promise(resolve => setTimeout(resolve, 400));
+    assert.match(await run('window.busyAlert'), /동기화/);
+    assert.ok(await run('!!document.querySelector(\'.group [role=checkbox][aria-checked=true]\')'));
+    simulateBusy = false;
+    await run('window.alert=window.savedAlert; true');
+    console.log('PASS desktop: busy delete preserved selection');
     assert.deepEqual(await run('api.loadMembers()'), original);
     assert.equal((await run('api.getSmsHistory({page:1,limit:10,filter:"all"})')).totalCount, 0);
     console.log('PASS desktop: compact profile, selection survives label failure and retry, cancelled deletion', metrics);
     console.log('PASS desktop: persistent label links, 116x34 buttons, preview, list, conflicts, unlink, roster intact');
+    failNextStats = true;
+    await run('window.alert=message=>{window.statsAlert=message}; true');
+    await clickButton('선택 삭제');
+    await clickButton('확인');
+    await waitForText('선택 회원 문자 발송', false);
+    await waitForText('1-9 표시');
+    assert.match(await run('window.statsAlert'), /통계/);
+    await run('window.alert=window.savedAlert; true');
+    console.log('PASS desktop: deleting refreshes the member list despite a failed stats query');
+    assert.equal((await run('api.loadMembers()')).length, original.length - 1);
+    console.log('PASS desktop: retry after sync deletes exactly one fixture and clears selection');
+  }
+  async function verifyPagedDelete() {
+    const tenant = '다중선택사 (시연)';
+    const rows = Array.from({ length: 51 }, (_, i) => ({
+      name: '회원' + (i + 1), 신도번호: String(i + 1), 위치명: '시험당', DM: '미동의',
+    }));
+    await logout();
+    await login(tenant);
+    assert.ok((await run('api.activateExcelSource(' + JSON.stringify(rows) + ')')).ok);
+    await logout();
+    failNextStats = true;
+    await login(tenant);
+    await waitForText('회원 명단을 불러오지 못했습니다.');
+    await waitForText('등록된 회원이 없습니다.', false);
+    await clickButton('다시 조회');
+    await waitForText('51명 중 1-50 표시');
+    await waitForText('시험당');
+    console.log('PASS desktop: retry after initial statistics failure restores filters and members');
+    const selectFirst = () => run('document.querySelector(".group [role=checkbox]").click()');
+    await selectFirst();
+    const changeSearch = value => run(`{
+      const input = document.querySelector('input[placeholder*="검색"]');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(value)});
+      input.dispatchEvent(new Event('input', {bubbles:true}));
+      !document.body.innerText.includes('선택 삭제') && document.querySelector('.group [role=checkbox]').disabled;
+    }`);
+    failNextPage = true;
+    assert.equal(await changeSearch('회원1'), true);
+    await waitForText('회원 명단을 불러오지 못했습니다.');
+    assert.equal(await run('document.querySelectorAll(".group [role=checkbox]").length'), 0);
+    await waitForText('선택 삭제', false);
+    await clickButton('다시 조회');
+    await waitForText('11명 중 1-11 표시');
+    console.log('PASS desktop: failed search hides old rows, retry loads only matching members');
+    await changeSearch('');
+    await waitForText('51명 중 1-50 표시');
+    await selectFirst();
+    await clickButton('2');
+    await waitForText('51명 중 51-51 표시');
+    await selectFirst();
+    await clickButton('선택 삭제');
+    await waitForText('선택한 2명의 회원을 삭제하시겠습니까?');
+    failNextPage = true;
+    await run('window.savedPageAlert=window.alert; window.pageAlerts=[]; window.alert=m=>window.pageAlerts.push(m); true');
+    await clickButton('확인');
+    await waitForText('회원 명단을 불러오지 못했습니다.');
+    assert.equal((await run('api.loadMembers()')).length, 49);
+    await waitForText('선택 삭제', false);
+    await clickButton('다시 조회');
+    await waitForText('49명 중 1-49 표시');
+    assert.deepEqual(await run('window.pageAlerts'), []);
+    await run('window.alert=window.savedPageAlert; true');
+    assert.equal(await run('document.querySelectorAll(".group [role=checkbox]").length'), 49);
+    assert.equal(await run('document.querySelectorAll(".group [aria-checked=true]").length'), 0);
+    const remaining = await run('api.loadMembers()');
+    assert.deepEqual(remaining.map(row => Number(row.신도번호)).sort((a, b) => a - b),
+      Array.from({ length: 49 }, (_, i) => i + 2));
+    console.log('PASS desktop: cross-page deletion lands on a populated last page');
+
+    // Deliver the previous account's retry only after the other dashboard is ready.
+    failNextPage = true;
+    await changeSearch('회원2');
+    await waitForText('회원 명단을 불러오지 못했습니다.');
+    const lease = await run('api.sessionId()');
+    let release;
+    holdNextPage = page => new Promise(resolve => { release = () => resolve(page); });
+    await clickButton('다시 조회');
+    for (let i = 0; !release && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 50));
+    assert.ok(release);
+    await logout();
+    await login('testA');
+    await waitForText('1명 중 1-1 표시');
+    assert.notEqual(await run('api.sessionId()'), lease);
+    release();
+    await new Promise(resolve => setTimeout(resolve, 300));
+    await waitForText('1명 중 1-1 표시');
+    await waitForText('시험당', false);
+    await waitForText('회원 명단을 불러오지 못했습니다.', false);
+    assert.equal((await run('api.loadMembers()'))[0].name, 'sample');
+    await logout();
+    await login(tenant);
+    await waitForText('49명 중 1-49 표시');
+    assert.deepEqual(await run('api.loadMembers()'), remaining);
+    console.log('PASS desktop: previous tenant retry cannot replace the active roster');
   }
   async function verifyRestore() {
     const demo = '연등사 (시연)';
@@ -514,12 +659,36 @@ async function smoke() {
     assert.notEqual(await run('api.sessionId()'), firstLease);
     assert.equal((await run('api.loadMembers()')).length, 0);
     assert.equal(await run('api.getAutoSmsConfig()'), null);
+    await clickButton('MDB 연동');
+    await waitFor('div.fixed input[type=password]:enabled');
+    await clickButton('선택');
+    await waitFor('div.fixed input[type=password]:disabled');
+    assert.equal(await run('document.body.innerText.includes("데이터 양에 따라")'), false);
+    cancelPicker();
+    await waitFor('div.fixed input[type=password]:enabled');
+    await run('document.querySelector("div.fixed button svg.lucide-x").closest("button").click()');
+    console.log('PASS desktop: choosing a file does not start the sync progress screen');
     await run('document.querySelector(\'button[title="로그아웃"]\').click()');
     await login('testA');
     assert.notEqual(await run('api.sessionId()'), firstLease);
     assert.equal((await run('api.getMembersPage({statusFilter:"종료"})')).members[0].name, 'sample');
     assert.equal((await run('api.getAutoSmsConfig()')).time, '09:45');
     console.log('PASS desktop: isolated login A -> B -> A, rows, filters and SMS config');
+    await waitFor('input[placeholder*="검색"]');
+    await waitForText('총인원');
+    // Reset the filter while the typed value has not yet reached the page query.
+    for (const badge of ['만료', '총인원', '총인원']) {
+      await run(`{
+        const input = document.querySelector('input[placeholder*="검색"]');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'no-match');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        Array.from(document.querySelectorAll('button')).find(b => b.innerText.trim().startsWith('${badge}')).click();
+      }`);
+      await new Promise(resolve => setTimeout(resolve, 350));
+      assert.equal(await run('document.querySelector(\'input[placeholder*="검색"]\').value'), '');
+      await waitForText('1명 중');
+    }
+    console.log('PASS desktop: changing or reselecting a filter cancels pending search');
     await chooseExcel([{ 상품: 'A', 수량: 1 }]);
     await waitForText('회원 명단인지 확인해 주세요');
     await clickButton('취소');
@@ -545,6 +714,7 @@ async function smoke() {
     await run('document.querySelector("div.fixed button svg.lucide-x").closest("button").click()');
     if (process.platform === 'win32') await verifyUpdate();
     await verifyRestore();
+    await verifyPagedDelete();
     await verifyLabels();
   } finally {
     close();

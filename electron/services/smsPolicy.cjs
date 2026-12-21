@@ -13,6 +13,13 @@ const oldDefaults = {
   '1week': '[만료 1주 전 안내]\n{대주}님, 인등 만료가 1주 남았습니다.',
 };
 
+function pauseSchedule(store) {
+  const raw = store.get('autoSmsConfig');
+  if (!raw?.enabled) return false;
+  store.set('autoSmsConfig', { ...raw, enabled: false });
+  return true;
+}
+
 function getConfig(store) {
   const config = store.get('autoSmsConfig');
   if (!config) return null;
@@ -84,4 +91,4 @@ function renderSms(template, fields) {
   return { text, error: missing && ('명단에 ' + missing + ' 항목이 없습니다. 문자 내용을 확인해 주세요.') };
 }
 
-module.exports = { renderSms, getConfig, isOptedOut, mergeOutcome, writeJson, messageError, historyTarget, historyKey };
+module.exports = { renderSms, getConfig, pauseSchedule, isOptedOut, mergeOutcome, writeJson, messageError, historyTarget, historyKey };

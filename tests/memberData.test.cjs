@@ -200,6 +200,20 @@ test('a cancelled read releases the current Excel roster and its send status tog
   assert.equal(db.loadAll()[0].name, 'Excel');
 });
 
+test('회원 검색의 %, _, !는 입력한 문자만 찾는다', t => {
+  const { db } = fixture(t);
+  db.replaceFromExcel([
+    { 동참자: '회원_1', 대주: '가정!1' },
+    { 동참자: '회원21', 대주: '가정%1' },
+    { 동참자: '회원31', 대주: '가정31' },
+  ]);
+  const matches = search => db.getMembersPage({ search }).members.map(row => row.동참자);
+  assert.deepEqual(matches('회원_1'), ['회원_1']);
+  assert.deepEqual(matches('%'), ['회원21']);
+  assert.deepEqual(matches('!1'), ['회원_1']);
+  assert.deepEqual(matches('회원%1'), []);
+});
+
 test('대주, 동참자, 전화번호 검색 및 납부월 누락 표시는 원본 행을 바꾸지 않는다', t => {
   const { db } = fixture(t);
   db.replaceFromExcel([
@@ -220,4 +234,44 @@ test('대주, 동참자, 전화번호 검색 및 납부월 누락 표시는 원�
   service.validateTargets([row]);
   assert.throws(() => service.validateTargets([{...row,phone:'010-0000-0000'}]));
   assert.deepEqual(db.loadAll(), before);
+});
+
+test('worker paging keeps indexed order, filters, delta rollback and session boundaries', async t => {
+  const { openQueue } = require('../electron/services/memberJobs.cjs');
+  const { db } = fixture(t);
+  const rows = [
+    { mdbReceiveMemberId: 1, 신도번호: '02', 동참자: '첫째', 대주: '하늘', phone: '(000) 123-456', 위치명: 'A' },
+    { mdbReceiveMemberId: 2, 신도번호: '2', 동참자: '둘째', 위치명: 'A' },
+    { mdbReceiveMemberId: 3, 신도번호: '2', 동참자: '셋째', 위치명: 'A' },
+    { mdbReceiveMemberId: 4, 신도번호: '10', 동참자: '넷째', 최종납부월: '2020-02' },
+  ];
+  db.upsertMdbRows(rows, { fullSync: true });
+  const cwd = path.dirname(db.dbPath);
+  const writer = openQueue(cwd, 'write');
+  const reader = openQueue(cwd, 'read');
+  const page = options => reader.run('getMembersPage', options);
+  try {
+    assert.deepEqual((await page({})).members.map(m => m.동참자), ['넷째', '셋째', '둘째', '첫째']);
+    assert.deepEqual((await page({ location: 'A', sortDir: 'asc' })).members.map(m => m.동참자), ['첫째', '셋째', '둘째']);
+    assert.equal((await page({ location: '미지정', statusFilter: '종료' })).totalCount, 1);
+    assert.equal((await page({ page: 2, limit: 2 })).members[0].동참자, '둘째');
+    assert.equal((await page({ search: '0012345' })).totalCount, 1);
+    await writer.run('beginMdbDelta');
+    await writer.run('stageMdbDelta', rows.map(row => ({ ...row, mdbDeleted: true })));
+    await assert.rejects(writer.run('commitMdbDelta', false), /모든 회원/);
+    assert.equal((await page({})).totalCount, 4);
+    await writer.run('beginMdbDelta');
+    await writer.run('stageMdbDelta', [{ ...rows[0], 대주: '바다' }]);
+    assert.equal((await page({ search: '하늘' })).totalCount, 1);
+    await writer.run('commitMdbDelta', false);
+    assert.equal((await page({ search: '하늘' })).totalCount, 0);
+    assert.equal((await page({ search: '바다' })).totalCount, 1);
+    const pending = page({});
+    const closed = reader.close();
+    await assert.rejects(pending, /세션/);
+    await closed;
+    await assert.rejects(page({}), /세션/);
+  } finally {
+    await Promise.all([reader.close(), writer.close()]);
+  }
 });

@@ -13,6 +13,8 @@ import {
 } from '../service/firebaseSyncService';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
+import { PcStatusDialog } from './PcStatusDialog';
+import { AutoSmsOwnerDialog } from './AutoSmsOwnerDialog';
 
 const firebaseActions = { listTemples, setTempleElectronicLabel, createTemple, createTempleAccount, deleteTemple, deleteTempleAccount };
 
@@ -26,7 +28,7 @@ interface Props {
 
 type Action =
   | { kind: 'add-temple' }
-  | { kind: 'add-account'; temple: ManagedTemple }
+  | { kind: 'add-account'; temple: ManagedTemple; previous?: {uid: string; loginId: string; password: string} }
   | { kind: 'delete-temple'; temple: ManagedTemple }
   | { kind: 'delete-account'; temple: ManagedTemple; uid: string; loginId: string };
 
@@ -61,6 +63,7 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
   const [saving, setSaving] = useState(false);
   const [actionError, setActionError] = useState('');
   const [unconfirmed, setUnconfirmed] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
   const refreshVersion = useRef(0);
   const submitting = useRef(false);
   const requestIds = useRef(new Map<string, string>());
@@ -85,10 +88,11 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
     }
   }, [actions]);
 
+  const cancelRefresh = useCallback(() => { refreshVersion.current++; }, []);
   useEffect(() => {
     void refresh();
-    return () => { refreshVersion.current++; };
-  }, [refresh]);
+    return cancelRefresh;
+  }, [refresh, cancelRefresh]);
 
   const toggleLabels = async (temple: ManagedTemple) => {
     if (changesLocked || submitting.current) return;
@@ -110,6 +114,7 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
   const openAction = (next: Action) => {
     if (changesLocked) return;
     requestIds.current.clear();
+    setShowPassword(false);
     setUnconfirmed(false);
     setDeleteError('');
     setActionError('');
@@ -146,8 +151,9 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
           const loginId = String(values.get('loginId') ?? '').trim();
           await actions.createTempleAccount({
             templeId: action.temple.id,
+            ...(action.previous ? {replaces: action.previous.uid} : {}),
             loginId,
-            password: String(values.get('password') ?? ''),
+            password: action.previous?.password ?? String(values.get('password') ?? ''),
             requestId: requestIdFor(loginId),
           });
           break;
@@ -239,9 +245,12 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
                     <Wallet aria-hidden className="size-4" />
                     솔라피 잔액
                     <span className="font-medium tabular-nums text-slate-900">
-                      {temple.solapiBalance === null ? '조회 내역 없음' : `${temple.solapiBalance.toLocaleString('ko-KR')}원`}
+                      {temple.solapiReadFailed ? '확인 불가' : temple.solapiBalance === null ? '조회 내역 없음' : `${temple.solapiBalance.toLocaleString('ko-KR')}원`}
                     </span>
                   </p>
+                  {temple.solapiReadFailed && <p role="alert" className="mt-1 text-sm text-amber-800">
+                    문자 설정을 조회하지 못했습니다. 목록을 새로고침해 주세요.
+                  </p>}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button type="button" role="switch" aria-label={temple.name + ' 전자라벨'}
@@ -254,6 +263,8 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
                     </span>
                     {temple.electronicLabel ? '켜짐' : '꺼짐'}
                   </button>
+                  {actions === firebaseActions && <PcStatusDialog temple={temple} />}
+                  {actions === firebaseActions && <AutoSmsOwnerDialog id={temple.id} name={temple.name} disabled={changesLocked}/>}
                   <Button variant="outline" size="sm" disabled={changesLocked} onClick={() => openAction({ kind: 'add-account', temple })}>
                     <Plus /> 계정 추가
                   </Button>
@@ -273,21 +284,36 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
                         <span className="break-all font-medium">{member.loginId}</span>
                         {(!member.isActive || member.creationPending || member.deletionPending) && <span className="text-xs text-slate-500">비활성</span>}
                         {member.deletionPending ? (
-                          <span className="text-xs text-amber-800">삭제 대기 · 삭제를 다시 시도해 주세요.</span>
+                          <span className="text-xs text-amber-800">{temple.retired ? '삭제 대기 · 이전 관리 환경에서 먼저 처리하세요.' : '삭제 대기 · 삭제를 다시 시도해 주세요.'}</span>
                         ) : member.creationPending && (
-                          <span className="text-xs text-amber-800">생성 대기 · 계정을 삭제한 뒤 다시 등록할 수 있습니다.</span>
+                          <span className="text-xs text-amber-800">{temple.retired ? '생성 대기 · 이전 관리 환경에서 먼저 처리하세요.' : '생성 대기 · 계정을 삭제한 뒤 다시 등록할 수 있습니다.'}</span>
                         )}
                       </div>
                       <Button variant="ghost" size="sm" className="text-red-700 hover:text-red-800"
-                        aria-label={`${member.loginId} 계정 삭제`} disabled={changesLocked}
+                        aria-label={`${member.loginId} 계정 ${temple.retired ? '사용 종료' : '삭제'}`}
+                        disabled={changesLocked || (!!temple.retired && (member.creationPending || member.deletionPending))}
                         onClick={() => openAction({ kind: 'delete-account', temple, uid: member.uid, loginId: member.loginId })}>
-                        <Trash2 /> {member.deletionPending ? '삭제 재시도' : '삭제'}
+                        <Trash2 /> {temple.retired ? '사용 종료' : member.deletionPending ? '삭제 재시도' : '삭제'}
                       </Button>
                     </li>
                   ))}
                 </ul>
               ) : (
                 <p className="border-t border-slate-100 px-5 py-3 text-sm text-slate-500">소속 계정이 없습니다.</p>
+              )}
+              {!!temple.retired?.length && (
+                <details className="border-t px-5 py-3 text-sm">
+                  <summary className="cursor-pointer text-slate-600">사용 종료 계정 ({temple.retired.length})</summary>
+                  {temple.retired.map(previous => (
+                    <div className="flex items-center justify-between py-2" key={previous.uid}>
+                      <bdi>{previous.loginId}</bdi>
+                      {previous.unavailable ? <span>기존 아이디 확인 필요 · 재발급 불가</span> :
+                      <Button variant="outline" size="sm" disabled={changesLocked}
+                        onClick={() => openAction({kind: 'add-account', temple,
+                          previous: {...previous, password: crypto.randomUUID().replaceAll('-', '').slice(0, 20) + 'Aa1!'}})}>동일 아이디 재발급</Button>}
+                    </div>
+                  ))}
+                </details>
               )}
             </section>
           ))}
@@ -304,7 +330,10 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
           {action && (
             <Dialog.Content className="fixed left-1/2 top-1/2 max-h-[90vh] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 overflow-y-auto break-words rounded-xl bg-white p-6 shadow-xl"
               aria-describedby={action.kind === 'add-temple' ? undefined : 'temple-action-description'}>
-              <Dialog.Title className="mb-3 text-lg font-semibold">{titles[action.kind]}</Dialog.Title>
+              <Dialog.Title className="mb-3 text-lg font-semibold">
+                {action.kind === 'add-account' && action.previous ? '동일 아이디 재발급'
+                  : action.kind === 'delete-account' && action.temple.retired ? '계정 사용 종료' : titles[action.kind]}
+              </Dialog.Title>
               <form onSubmit={submit} className="space-y-4">
                 {action.kind === 'add-temple' && (
                   <label className="block space-y-1.5 text-sm font-medium">
@@ -318,7 +347,9 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
                     {action.kind === 'delete-temple' && ' 사찰을 목록에서 삭제할까요?'}
                     <TempleId id={action.temple.id} />
                     {action.kind === 'delete-account' && (
-                      <span className="mt-3 block"><strong>{action.loginId}</strong> 계정을 삭제하면 이 아이디의 로그인 권한이 사라집니다.</span>
+                      <span className="mt-3 block"><strong>{action.loginId}</strong>{action.temple.retired
+                        ? ' 계정의 사찰 접근을 차단합니다. 인증 기록과 PC 자료는 남습니다. 오프라인 PC에서는 별도로 로그아웃해 주세요.'
+                        : ' 계정을 삭제하면 이 아이디의 로그인 권한이 사라집니다.'}</span>
                     )}
                   </Dialog.Description>
                 )}
@@ -327,12 +358,28 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
                     <label className="block space-y-1.5 text-sm font-medium">
                       <span>아이디</span>
                       <Input name="loginId" required minLength={3} maxLength={64} pattern={'[A-Za-z0-9._\\-]{3,64}'}
-                        placeholder="영문, 숫자, 점, 밑줄, 하이픈" autoComplete="off" readOnly={saving || unconfirmed} />
+                        placeholder="영문, 숫자, 점, 밑줄, 하이픈" autoComplete="off" defaultValue={action.previous?.loginId} readOnly={!!action.previous || saving || unconfirmed} />
                     </label>
+                    {action.temple.retired && !action.previous && <p className="text-sm text-amber-800">
+                      발급 도중 연결이 끊기면 목록을 확인한 뒤 같은 아이디로 다시 시도하세요.
+                    </p>}
+                    {action.previous && <p className="text-sm text-amber-800">
+                      이 사찰의 기존 PC 명단에 접근할 새 계정입니다.
+                      첫 접속 후 자동 문자 설정을 확인해 주세요.
+                    </p>}
                     <label className="block space-y-1.5 text-sm font-medium">
                       <span>초기 비밀번호</span>
-                      <Input name="password" type="password" required minLength={6} placeholder="6자 이상" autoComplete="new-password" readOnly={saving || unconfirmed} />
+                      {action.previous
+                        ? <Input readOnly type={showPassword ? 'text' : 'password'} autoComplete="off"
+                            value={action.previous.password} className="font-mono" onFocus={e => e.currentTarget.select()} />
+                        : <Input name="password" type="password" required minLength={6} placeholder="6자 이상" autoComplete="new-password" readOnly={saving || unconfirmed} />}
                     </label>
+                    {action.previous && <Button type="button" variant="outline" size="sm" onClick={() => setShowPassword(v => !v)}>
+                      {showPassword ? '비밀번호 숨기기' : '비밀번호 보기'}
+                    </Button>}
+                    {action.previous && <label className="block text-sm">
+                      <input type="checkbox" required /> 이 창에서만 보이는 새 비밀번호를 안전하게 보관했습니다.
+                    </label>}
                   </>
                 )}
                 {actionError && <p role="alert" className="text-sm text-red-700">{actionError}</p>}
@@ -344,7 +391,8 @@ export const MasterAdminPage = ({ account, onLogout, actions = firebaseActions }
                 <div className="flex justify-end gap-2">
                   <Dialog.Close asChild><Button type="button" variant="outline" disabled={saving}>{unconfirmed ? '닫기' : '취소'}</Button></Dialog.Close>
                   <Button type="submit" disabled={changesLocked} variant={deleting ? 'destructive' : 'default'}>
-                    {saving ? '처리 중…' : deleting ? '삭제' : unconfirmed ? '다시 시도' : '추가'}
+                    {saving ? '처리 중…' : action.kind === 'delete-account' && action.temple.retired ? '사용 종료'
+                      : deleting ? '삭제' : unconfirmed ? '다시 시도' : action.kind === 'add-account' && action.previous ? '재발급' : '추가'}
                   </Button>
                 </div>
               </form>

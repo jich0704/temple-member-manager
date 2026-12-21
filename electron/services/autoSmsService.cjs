@@ -2,7 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const { randomUUID } = require('node:crypto');
 const { BATCH_LIMIT, senderDigits, sendOnce } = require('./smsTransport.cjs');
-const { renderSms, getConfig, isOptedOut, mergeOutcome, historyTarget, messageError, writeJson } = require('./smsPolicy.cjs');
+const { renderSms, getConfig, pauseSchedule, isOptedOut, mergeOutcome, historyTarget, messageError, writeJson } = require('./smsPolicy.cjs');
 
 const RETRY_DELAY = 15 * 60 * 1000;
 
@@ -35,20 +35,54 @@ module.exports = function setupAutoSmsService(ipcMain, store, getSolapiSession, 
   let running = false;
   let configVersion = 0;
   let emptyRun;
+  let changing = false;
+  const cloud = ipcMain.smsCloud && require('./autoSmsCloud.cjs').cloud(ipcMain.smsCloud,store,logPath,readLog);
+  const busy = () => running || changing || disposed;
+  ipcMain.handle('auto-sms-pc', () => cloud ? cloud.status() : null);
+  ipcMain.handle('pause-auto-sms', () => {
+    if (changing || disposed) throw Error('설정 처리가 끝나면 다시 시도하세요.');
+    pauseSchedule(store);
+    configVersion++;
+    return true;
+  });
+  ipcMain.handle('restore-auto-sms-pc', async (_, expected) => {
+    if (!cloud || busy() || restorePending() || updatePending()) throw Error('작업이 끝난 뒤 다시 시도하세요.');
+    changing = true;
+    try {
+      configVersion++;
+      return await cloud.restore(expected);
+    } finally { changing = false; }
+  });
+  // Scope consent to this PC and replacement UID, without clearing other users' schedules.
+  const requiresReview = () => ipcMain.reissuedUid && store.get('reviewedSmsUid') !== ipcMain.reissuedUid;
 
   ipcMain.handle('get-auto-sms-config', () => {
     const config = getConfig(store);
-    return config && restorePending() ? { ...config, enabled: false } : config;
+    return config && (restorePending() || requiresReview() || (cloud && !cloud.initialized())) ? { ...config, enabled: false } : config;
   });
   ipcMain.handle('save-auto-sms-config', (_, config) => {
     if (config?.enabled && updatePending()) throw new Error('업데이트 검사가 끝난 뒤 자동 문자를 켜 주세요.');
     if (restorePending()) throw new Error('명단 복원 후 설정 정리가 끝나지 않았습니다. 앱을 다시 열어 주세요.');
-    store.set('autoSmsConfig', config);
-    configVersion++;
-    return true;
+    const save = () => {
+      store.set('autoSmsConfig', config);
+      if (ipcMain.reissuedUid) store.set('reviewedSmsUid', ipcMain.reissuedUid);
+      configVersion++;
+      return true;
+    };
+    if (!cloud) return save();
+    if (busy()) throw Error('백업 또는 발송 중입니다.');
+    changing = true;
+    // Stopping an existing schedule must be effective even if the network just failed.
+    return Promise.resolve().then(async ()=>{
+      if (!config.enabled) pauseSchedule(store);
+      await cloud.checkpoint(readLog(logPath),config);
+      if (disposed || restorePending() || (config.enabled && updatePending())) return false;
+      return save();
+    }).finally(()=>{changing=false;});
   });
 
   async function run() {
+    if (changing || requiresReview() || (cloud && !cloud.initialized())) return;
     const settings = getSolapiSession();
     if (!settings?.solapiApiKey || !settings.solapiApiSecret || !canSend()) return;
     const config = getConfig(store);
@@ -98,6 +132,7 @@ module.exports = function setupAutoSmsService(ipcMain, store, getSolapiSession, 
     for (const rule of config.rules) {
       if (!stillCurrent()) return;
       if (!rule.enabled || !rule.template) continue;
+      let expectedHead = store.get('smsBackupCursor')?.head;
       const log = readLog(logPath);
       const rows = memberRepository.getAutoSmsCandidates({ warningDays: 30 });
       const candidates = collectTargets(rows, rule, config, today, log, day, retry);
@@ -118,11 +153,23 @@ module.exports = function setupAutoSmsService(ipcMain, store, getSolapiSession, 
         let result;
         let outcome = { deliveryStatus: 'failed', successCount: 0, failedCount: 0, failedTargets: [] };
         let errorMsg;
+        let backupFailure;
         if (batch.length) {
+          // On an outage, leave the batch unreserved so the next tick can retry after verification.
+          if (ipcMain.authorizeSms) {
+            if (!await ipcMain.authorizeSms() || !stillCurrent()) return;
+            if (memberRepository.getMemberById && batch.some(({member}) =>
+              JSON.stringify(memberRepository.getMemberById(member.index)) !== JSON.stringify(member))) return;
+          }
           // 요청 전에 기록한다. 응답 유실·앱 종료 시에도 같은 요청을 다시 보내지 않는다.
           const reserving = readLog(logPath);
           for (const { key } of batch) reserving[key] = { pending: true };
+          // The successor must already know which recipients to hold even if this PC dies in sendOnce.
+          const reservation = cloud && await cloud.checkpoint(reserving,config,expectedHead);
           writeJson(logPath, reserving);
+          if (cloud && (!await cloud.confirm(reservation) || !stillCurrent() ||
+            (memberRepository.getMemberById && batch.some(({member}) =>
+              JSON.stringify(memberRepository.getMemberById(member.index)) !== JSON.stringify(member))))) return;
           let rejected = false;
           try {
             // 중복 행과 충돌은 이미 걸렀다. 가족 번호를 공유하는 다른 인등도 각각 접수한다.
@@ -153,6 +200,11 @@ module.exports = function setupAutoSmsService(ipcMain, store, getSolapiSession, 
             }
           }
           writeJson(logPath, latestLog);
+          if (cloud && !disposed) {
+            // A failed result upload must never discard a local provider receipt.
+            try { expectedHead = (await cloud.finish(reservation,latestLog,config)).head; }
+            catch (error) { backupFailure = error; }
+          }
           if (outcome.deliveryStatus === 'unknown' || (outcome.deliveryStatus === 'partial' && !failed.size)) {
             errorMsg = '접수 대상이 불분명하여 자동 재시도를 보류했습니다. 솔라피에서 결과를 확인해 주세요.';
           }
@@ -164,8 +216,10 @@ module.exports = function setupAutoSmsService(ipcMain, store, getSolapiSession, 
           id: randomUUID(), date: new Date().toISOString(),
           template: '[자동 발송' + (retry ? ' 재시도' : '') + ']\n' + rule.template,
           hasImage: false, targets: page.map(t => historyTarget(t.member)), success, ...summary, result,
-          errorMsg: success ? undefined : errorMsg || invalid[0]?.error || summary.failedCount + '명 접수 실패',
+          errorMsg: backupFailure ? '접수 결과는 로컬에 저장됐습니다. 자동 발송 설정에서 백업을 확인하세요.'
+            : success ? undefined : errorMsg || invalid[0]?.error || summary.failedCount + '명 접수 실패',
         });
+        if (backupFailure) throw backupFailure;
       }
     }
     if (disposed) return;
@@ -176,6 +230,7 @@ module.exports = function setupAutoSmsService(ipcMain, store, getSolapiSession, 
     }
     store.set('autoSmsRetryAt', nextRetryAt);
     store.set('lastAutoSmsRunDate', day);
+    if (cloud) await cloud.checkpoint(readLog(logPath),config);
     if (!retry && nextRetryAt && nextRetryAt <= Date.now() && stillCurrent()) await run();
   }
 
@@ -185,6 +240,9 @@ module.exports = function setupAutoSmsService(ipcMain, store, getSolapiSession, 
     try {
       await run();
     } catch (error) {
+      if (cloud && !disposed && [403,404].includes(error.status)) {
+        pauseSchedule(store);
+      }
       console.error('자동 발송 중단', error);
     } finally {
       running = false;
@@ -197,7 +255,7 @@ module.exports = function setupAutoSmsService(ipcMain, store, getSolapiSession, 
     disposed = true;
     clearInterval(timer);
   };
-  dispose.isRunning = () => running;
+  dispose.isRunning = () => running || changing;
   return dispose;
 };
 
@@ -226,9 +284,9 @@ function collectTargets(rows, rule, config, today, log, day, retry) {
     const groupKey = lamp || member.mdbReceiveMemberId ? JSON.stringify([location, ...slot, type, paymentMonth]) : key;
     // 구버전은 인등위치 열을 무시하고 위치명만 사용했다. 이전 키와 정규화된 키 모두 검사한다.
     const oldLamp = member['인등번호'] || member.index || phone;
-    const prior = log[key] || log[[oldLocation, oldLamp, ...rawSuffix].join('_')]
-      || log[[location, lamp || member.mdbReceiveMemberId || member.index || phone, ...suffix].join('_')]
-      || (!lamp && log[JSON.stringify([location, phone, name, ...rawSuffix])]);
+    const records = [log[key], log[[oldLocation, oldLamp, ...rawSuffix].join('_')],
+      log[[location, lamp || member.mdbReceiveMemberId || member.index || phone, ...suffix].join('_')],
+      !lamp && log[JSON.stringify([location, phone, name, ...rawSuffix])]];
     const macros = { ...member, '대주': member['대주'] || name, '최종납부월': paymentMonth, '만료일': paymentMonth + '-' + expiry.getDate(), '남은일수': days };
     const { text, error: templateError } = renderSms(rule.template, macros);
     const target = { key, member, phone, name, text, error: !phone ? '전화번호가 비어 있습니다.' : templateError || messageError(text) };
@@ -236,7 +294,13 @@ function collectTargets(rows, rule, config, today, log, day, retry) {
     const group = groups.get(groupKey) || { members: new Map(), location, lamp };
     if (isOptedOut(member)) group.optedOut = true;
     else group.members.set(identity, target);
-    if (prior) group.prior = prior;
+    // A retry under a different spelling must never override a receipt or uncertain request.
+    for (const entry of records) {
+      if (!entry) continue;
+      const rank = entry.pending || (!entry.retryDay && !entry.exhausted) ? 4
+        : entry.exhausted === day ? 3 : entry.retryDay === day ? 2 : 1;
+      if (rank > (group.rank || 0)) { group.rank = rank; group.prior = entry; }
+    }
     groups.set(groupKey, group);
   }
 

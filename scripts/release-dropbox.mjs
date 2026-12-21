@@ -1,4 +1,6 @@
-import { checkDestination, originalProject } from './release-sites.mjs';
+import { checkDestination, originalProject, stageName } from './release-sites.mjs';
+import { createHash } from 'node:crypto';
+import { appendFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -187,6 +189,11 @@ async function main() {
 
   const pkg = readPackageJson();
   const version = pkg.version;
+  // Staged files must never overwrite a binary referenced by the current feed, even on a retry.
+  const stage = process.env.SITE_STAGE === 'true';
+  const suffix = stage ? '-' + process.env.GITHUB_RUN_ID + '-' + process.env.GITHUB_RUN_ATTEMPT : '';
+  if (stage && !/^-\d+-\d+$/.test(suffix)) throw Error('배포 실행 번호가 없습니다.');
+  const remoteName = name => name.replace(/(\.[^.]+)$/, suffix + '$1');
   const productName = pkg.build?.productName || '연등관리시스템';
   const releaseDir = path.resolve('release', 'dropbox');
 
@@ -219,7 +226,7 @@ async function main() {
     }
 
     // 4. Windows .exe 분할 업로드
-    const exeDropboxPath = joinDropboxPath(config.folder, installerFileName);
+    const exeDropboxPath = joinDropboxPath(config.folder, remoteName(installerFileName));
     console.log(`[4/7] Windows 설치 파일 업로드 중...`);
     await uploadWithProgress(accessToken, installerLocalPath, exeDropboxPath, installerFileName);
     uploadedFileNames.push(installerFileName);
@@ -261,14 +268,14 @@ async function main() {
     let zipUrl = '';
 
     if (dmgArtifact) {
-      const dmgDropboxPath = joinDropboxPath(config.folder, dmgArtifact.name);
+      const dmgDropboxPath = joinDropboxPath(config.folder, remoteName(dmgArtifact.name));
       await uploadWithProgress(accessToken, dmgArtifact.fullPath, dmgDropboxPath, dmgArtifact.name);
       const rawDmgLink = await getOrCreatePublicViewLink(accessToken, dmgDropboxPath);
       dmgUrl = dropboxDownloadUrl(rawDmgLink, '.dmg').href;
       uploadedFileNames.push(dmgArtifact.name);
     }
     if (zipArtifact) {
-      const zipDropboxPath = joinDropboxPath(config.folder, zipArtifact.name);
+      const zipDropboxPath = joinDropboxPath(config.folder, remoteName(zipArtifact.name));
       await uploadWithProgress(accessToken, zipArtifact.fullPath, zipDropboxPath, zipArtifact.name);
       const rawZipLink = await getOrCreatePublicViewLink(accessToken, zipDropboxPath);
       zipUrl = dropboxDownloadUrl(rawZipLink, '.zip').href;
@@ -299,6 +306,18 @@ async function main() {
     uploadedSummary = [dmgArtifact?.name, zipArtifact?.name].filter(Boolean).join(', ');
   }
 
+  if (stage) {
+    const metadata = {
+      deployment: process.env.DEPLOYMENT_ID, platform, manifestUrl,
+      entry: nextManifest[platform],
+    };
+    const json = JSON.stringify(metadata);
+    const stagePath = joinDropboxPath(config.folder, stageName(process.env, platform));
+    await uploadSmallFile(accessToken, stagePath, json, {createOnly:true});
+    appendFileSync(process.env.GITHUB_OUTPUT, 'digest=' + createHash('sha256').update(json).digest('hex') + '\n');
+    console.log('설치 파일 준비 완료. 업데이트 목록은 현장별 최종 검증 후 반영합니다.');
+    return;
+  }
   const manifestJson = JSON.stringify(nextManifest, null, 2) + '\n';
   writeFileSync(manifestLocalPath, manifestJson, 'utf8');
   await uploadSmallFile(accessToken, manifestDropboxPath, manifestJson);

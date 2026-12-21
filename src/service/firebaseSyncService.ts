@@ -8,6 +8,7 @@ import {
 import {
   doc,
   getDoc,
+  getDocFromServer,
   setDoc,
   collection,
   addDoc,
@@ -15,9 +16,13 @@ import {
   runTransaction,
 } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
+import { isolatedSignup, resolveLogin, sparkAdmin } from './sparkAccounts';
 import {
+  sparkAccounts,
+  firebaseConfig,
   auth,
   configureAuthPersistence,
+  resetSignedOutStore,
   db,
   functions,
   isFirebaseConfigured,
@@ -32,6 +37,8 @@ export interface TempleAccount {
   isActive: boolean;
   isLocalMode?: boolean;
   isMasterAdmin?: boolean;
+  offline?: boolean;
+  initialSummary?: TempleSummaryPatch;
   templeId?: string;
 }
 
@@ -138,24 +145,41 @@ async function getApprovedTempleAccount(user: User): Promise<TempleAccount | nul
   }
 
   const templeRef = doc(db, 'temples', user.uid);
-  const templeSnap = await getDoc(templeRef);
+  const read = sparkAccounts ? getDocFromServer : getDoc;
+  const templeSnap = await read(templeRef);
   if (!templeSnap.exists()) return null;
 
   const data = templeSnap.data();
-  if (data.isActive !== true) return null;
+  if (data.isActive !== true || data.kind === 'temple' || data.creationPending || data.retired ||
+      data.accountDeletedAt || data.deletionPending || data.templeDeletedAt) return null;
 
   const templeId = typeof data.templeId === 'string' ? data.templeId : user.uid;
-  const temple = templeId === user.uid ? data : (await getDoc(doc(db, 'temples', templeId))).data();
+  const temple = templeId === user.uid ? data : (await read(doc(db, 'temples', templeId))).data();
   if (!temple || temple.templeDeletedAt) return null;
 
   return {
     uid: user.uid,
     templeId,
+    initialSummary: {appVersion: data.appVersion, locationStats: data.locationStats, mdbStatus: data.mdbStatus},
     loginId: legacyLabel(data.loginId) || user.email?.split('@')[0] || user.uid,
     templeName: legacyLabel(temple.templeName) || legacyLabel(temple.loginId) || templeId,
     isActive: true,
     isLocalMode: false,
   };
+}
+
+// 로그인 호출과 인증 관찰자가 같은 전환을 동시에 검증할 수 있다.
+// 완료된 승인 결과는 저장하지 않고, 재연결 및 권한 감시는 매번 별도로 검사한다.
+const pendingApproval = new WeakMap<User, Promise<TempleAccount | null>>();
+let usedSignedInStore = false;
+function verifySignIn(user: User): Promise<TempleAccount | null> {
+  if (!sparkAccounts) return getApprovedTempleAccount(user);
+  usedSignedInStore = true;
+  const pending = pendingApproval.get(user);
+  if (pending) return pending;
+  const check = getApprovedTempleAccount(user).finally(() => pendingApproval.delete(user));
+  pendingApproval.set(user, check);
+  return check;
 }
 
 /**
@@ -166,8 +190,7 @@ export function observeTempleAuthState(
   onChange: (state: TempleAuthState) => void
 ): Unsubscribe {
   const firebaseAuth = auth;
-  const firestoreDb = db;
-  if (!isFirebaseConfigured || !firebaseAuth || !firestoreDb) {
+  if (!isFirebaseConfigured || !firebaseAuth || !db) {
     if (isLocalAuthBypassAllowed) {
       const saved = getSavedSession();
       onChange(saved ? { status: 'authenticated', account: saved } : { status: 'signed-out' });
@@ -180,7 +203,10 @@ export function observeTempleAuthState(
   let disposed = false;
   let generation = 0;
   let profileUnsubscribe: Unsubscribe | null = null;
+  let stopChecks: (() => void) | undefined;
   const stopProfileObserver = () => {
+    stopChecks?.();
+    stopChecks = undefined;
     profileUnsubscribe?.();
     profileUnsubscribe = null;
   };
@@ -195,7 +221,9 @@ export function observeTempleAuthState(
 
     onChange({ status: 'loading' });
     try {
-      const account = await getApprovedTempleAccount(user);
+      const firestoreDb = db;
+      if (!firestoreDb) throw new Error('Firestore unavailable');
+      const account = await verifySignIn(user);
       if (stale()) return;
       if (!account) {
         await signOut(firebaseAuth);
@@ -210,18 +238,81 @@ export function observeTempleAuthState(
         return;
       }
 
+      const lock = () => {
+        if (stale()) return;
+        ++generation;
+        stopProfileObserver();
+        onChange({status:'verification-error', message:'사찰 계정의 사용 권한을 확인할 수 없습니다. 다시 로그인해 주세요.'});
+      };
+      let offline = false;
+      const connectivity = (value: boolean) => {
+        if (stale() || offline === value) return;
+        offline = value;
+        onChange({status:'authenticated', account:{...account, offline}});
+      };
+      const temporary = (error: unknown) => ['unavailable','deadline-exceeded','auth/network-request-failed']
+        .includes(String((error as {code?:string})?.code));
+      if (sparkAccounts) {
+        // Only this already verified session may continue locally. A cold start still
+        // requires getDocFromServer and a successful main-process verification.
+        let epoch = 0;
+        const disconnected = () => { ++epoch; connectivity(true); };
+        const check = async () => {
+          if (stale()) return;
+          const attempt = ++epoch;
+          try {
+            const fresh = await getApprovedTempleAccount(user);
+            if (!fresh || fresh.uid !== account.uid || fresh.templeId !== account.templeId) return lock();
+            if (attempt === epoch) connectivity(false);
+          } catch (error) {
+            if (!temporary(error)) return lock();
+            if (attempt === epoch) connectivity(true);
+          }
+        };
+        // Watch both documents for revocation. Keep a periodic server audit as a fallback.
+        const stopTemple = account.templeId && account.templeId !== account.uid
+          ? onSnapshot(doc(firestoreDb, 'temples', account.templeId), snapshot => {
+              if (stale() || snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) return;
+              if (!snapshot.exists() || snapshot.data().templeDeletedAt) lock();
+            }, error => {
+              if (stale()) return;
+              if (temporary(error)) connectivity(true);
+              else if (error.code === 'permission-denied') void signOut(firebaseAuth).catch(lock);
+              else lock();
+            })
+          : undefined;
+        let minutes = 0;
+        const timer = setInterval(() => {
+          if (offline || ++minutes >= 30) {
+            minutes = 0;
+            void check();
+          }
+        }, 60_000);
+        window.addEventListener('online', check);
+        window.addEventListener('offline', disconnected);
+        stopChecks = () => {
+          stopTemple?.();
+          clearInterval(timer);
+          window.removeEventListener('online', check);
+          window.removeEventListener('offline', disconnected);
+        };
+      }
       profileUnsubscribe = onSnapshot(doc(firestoreDb, 'temples', account.uid), async (snapshot) => {
         if (stale()) return;
         const profile = snapshot.data();
-        if (profile?.isActive === true && !profile.templeDeletedAt &&
+        if (profile?.isActive === true && profile.kind !== 'temple' && !profile.creationPending &&
+            !profile.retired && !profile.accountDeletedAt && !profile.deletionPending && !profile.templeDeletedAt &&
             (profile.templeId ?? account.uid) === account.templeId) return;
         onChange({ status: 'loading' });
         await signOut(firebaseAuth);
         if (!disposed) {
           onChange({ status: 'signed-out', message: '계정의 사찰 소속 또는 사용 권한이 변경되었습니다.' });
         }
-      }, () => {
-        // 네트워크 일시 장애는 이미 열린 로컬 화면을 즉시 로그아웃시키지 않는다.
+      }, error => {
+        if (sparkAccounts) {
+          if (temporary(error)) connectivity(true);
+          else lock();
+        }
       });
       onChange({ status: 'authenticated', account });
     } catch {
@@ -272,11 +363,16 @@ export async function loginTempleAccount(
   // 2) Firebase Auth 로그인 및 관리자가 사전에 만든 사찰 승인 문서 확인
   try {
     await configureAuthPersistence(rememberMe);
-    const email = toFirebaseEmail(cleanId);
+    if (sparkAccounts && usedSignedInStore && !auth.currentUser) {
+      await resetSignedOutStore();
+      usedSignedInStore = false;
+    }
+    const original = toFirebaseEmail(cleanId);
+    const email = sparkAccounts ? await resolveLogin(db, original) : original;
     const cred = await signInWithEmailAndPassword(auth, email, password);
     const nowIso = new Date().toISOString();
 
-    const account = await getApprovedTempleAccount(cred.user);
+    const account = await verifySignIn(cred.user);
     if (auth.currentUser?.uid !== cred.user.uid) return { ok: false, error: '로그인 세션이 변경되었습니다.' };
     if (!account) {
       await signOut(auth);
@@ -300,6 +396,8 @@ export async function loginTempleAccount(
       message = '아이디 또는 비밀번호가 일치하지 않습니다.';
     } else if (code === 'auth/too-many-requests') {
       message = '로그인 시도가 너무 많습니다. 잠시 후 다시 시도해 주세요.';
+    } else if (code === 'permission-denied') {
+      message = '사찰 접근 권한을 확인할 수 없습니다. 관리자에게 문의해 주세요.';
     }
     return { ok: false, error: message };
   }
@@ -329,6 +427,7 @@ export function watchLabelAccess(account: TempleAccount, apply: (enabled: boolea
     return () => { disposed = true; };
   }
 
+  let retryDelay = 10_000;
   let previous: boolean | undefined;
   const update = async (enabled: boolean) => {
     if (disposed) return;
@@ -341,11 +440,12 @@ export function watchLabelAccess(account: TempleAccount, apply: (enabled: boolea
       const verified = await window.api.refreshLabelAccess(token ?? null);
       if (disposed || current !== version) return;
       apply(verified);
-      if (verified === enabled) return;
+      if (verified === enabled) { retryDelay = 10_000; return; }
     } catch {
       if (disposed || current !== version) return;
     }
-    retry = setTimeout(() => void update(enabled), 10000);
+    retry = setTimeout(() => void update(enabled), retryDelay);
+    retryDelay = Math.min(retryDelay * 2, 300_000);
   };
   const unsubscribe = onSnapshot(doc(db, 'temples', templeId), { includeMetadataChanges: true }, snapshot => {
     if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) return;
@@ -363,10 +463,12 @@ export function watchLabelAccess(account: TempleAccount, apply: (enabled: boolea
 }
 
 export interface ManagedTemple {
+  retired?: {uid: string; loginId: string; unavailable?: boolean}[];
   id: string;
   name: string;
   electronicLabel: boolean;
   solapiBalance: number | null;
+  solapiReadFailed?: boolean;
   accounts: {
     uid: string;
     loginId: string;
@@ -382,14 +484,19 @@ async function callAdmin<Input, Output = void>(name: string, data: Input): Promi
   return result.data;
 }
 
-export const listTemples = () => callAdmin<undefined, { temples: ManagedTemple[] }>('listTemples', undefined);
-export const createTemple = (templeName: string, requestId: string) => callAdmin('createTemple', { templeName, requestId });
-export const createTempleAccount = (input: { templeId: string; loginId: string; password: string; requestId: string }) =>
-  callAdmin('createTempleAccount', input);
-export const deleteTempleAccount = (uid: string) => callAdmin('deleteTempleAccount', { uid });
-export const deleteTemple = (templeId: string) => callAdmin('deleteTemple', { templeId });
+function localAdmin() {
+  if (!db || !auth) throw new Error('Firebase 연결을 확인해 주세요.');
+  return sparkAdmin(db, auth, isolatedSignup(firebaseConfig));
+}
+export const listTemples = () => sparkAccounts ? localAdmin().listTemples() : callAdmin<undefined, { temples: ManagedTemple[] }>('listTemples', undefined);
+export const createTemple = (templeName: string, requestId: string) => sparkAccounts
+  ? localAdmin().createTemple(templeName, requestId) : callAdmin('createTemple', { templeName, requestId });
+export const createTempleAccount = (input: { templeId: string; loginId: string; password: string; requestId: string; replaces?: string }) =>
+  sparkAccounts ? localAdmin().createTempleAccount(input) : callAdmin('createTempleAccount', input);
+export const deleteTempleAccount = (uid: string) => sparkAccounts ? localAdmin().deleteTempleAccount(uid) : callAdmin('deleteTempleAccount', { uid });
+export const deleteTemple = (templeId: string) => sparkAccounts ? localAdmin().deleteTemple(templeId) : callAdmin('deleteTemple', { templeId });
 export const setTempleElectronicLabel = (templeId: string, enabled: boolean) =>
-  callAdmin('setTempleElectronicLabel', { templeId, enabled });
+  sparkAccounts ? localAdmin().setTempleElectronicLabel(templeId, enabled) : callAdmin('setTempleElectronicLabel', { templeId, enabled });
 
 export type SolapiSettings = Pick<Settings, 'solapiApiKey' | 'solapiApiSecret' | 'solapiSenderNumber'>;
 
@@ -403,35 +510,32 @@ export function getSolapiSettings(settings?: SolapiSettings) {
 
 export type TempleSolapi = ReturnType<typeof getSolapiSettings> & { balance: number | null };
 
-export function watchTempleSolapi(templeId: string, onChange: (config: TempleSolapi | null) => void) {
+export function watchTempleSolapi(templeId: string, onChange: (config: TempleSolapi | null) => void, onError: () => void) {
   if (!db) return () => {};
-  return onSnapshot(doc(db, 'temples', templeId, 'config', 'solapi'), (snapshot) => {
-    const data = snapshot.data();
+  return onSnapshot(doc(db, 'temples', templeId, 'config', 'solapiV2'), {includeMetadataChanges:true}, snapshot => {
+    const data = snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites ? undefined : snapshot.data();
     onChange(data ? { ...getSolapiSettings(data), balance: typeof data.balance === 'number' ? data.balance : null } : null);
-  }, () => onChange(null));
+  }, () => { onChange(null); onError(); });
 }
 
-export async function initializeLegacyTempleSolapi(templeId: string, settings: SolapiSettings) {
-  if (!db || !settings.solapiApiKey || !settings.solapiApiSecret) return;
-  const ref = doc(db, 'temples', templeId, 'config', 'solapi');
-  await runTransaction(db, async (transaction) => {
-    if (!(await transaction.get(ref)).exists()) {
-      transaction.set(ref, { ...getSolapiSettings(settings), balance: null });
-    }
-  });
-}
-
-export async function saveTempleSolapi(templeId: string, settings: SolapiSettings) {
+export async function saveTempleSolapi(templeId: string, settings: SolapiSettings, expected: TempleSolapi | null) {
   if (!db) throw new Error('Firebase 연결 설정이 없습니다.');
-  await setDoc(doc(db, 'temples', templeId, 'config', 'solapi'), {
-    ...getSolapiSettings(settings),
-    balance: null,
+  const ref = doc(db,'temples',templeId,'config','solapiV2');
+  await runTransaction(db, async tx => {
+    const snapshot = await tx.get(ref);
+    const current = getSolapiSettings(snapshot.data());
+    if (snapshot.exists() !== !!expected || (expected && (
+      current.solapiApiKey !== expected.solapiApiKey || current.solapiApiSecret !== expected.solapiApiSecret ||
+      current.solapiSenderNumber !== expected.solapiSenderNumber))) {
+      throw Object.assign(Error('문자 설정이 변경되었습니다.'), {code:'sms-settings-changed'});
+    }
+    tx.set(ref,{ ...getSolapiSettings(settings),balance:null },{merge:true});
   });
 }
 
-export async function saveTempleSolapiBalance(templeId: string, settings: SolapiSettings, balance: number | null) {
-  if (!db) return;
-  const ref = doc(db, 'temples', templeId, 'config', 'solapi');
+export async function saveTempleSolapiBalance(templeId: string, settings: SolapiSettings, balance: number | null, knownBalance?: number | null) {
+  if (!db || knownBalance === balance) return;
+  const ref = doc(db, 'temples', templeId, 'config', 'solapiV2');
   await runTransaction(db, async (transaction) => {
     const current = (await transaction.get(ref)).data();
     if (current && current.solapiApiKey === settings.solapiApiKey
@@ -442,25 +546,15 @@ export async function saveTempleSolapiBalance(templeId: string, settings: Solapi
   });
 }
 
-/**
- * 1. 사찰 실시간 요약 상태 동기화 (temples/{uid})
- * - 48만 건 원본 대신 요약 통계(locationStats), MDB 동기화 상태만 가볍게 업데이트
- */
+// Only the changed summary fields are written. Replace the derived statistics
+// map as a unit so a removed location does not linger after a full sync.
 export async function syncTempleSummary(uid: string, patch: TempleSummaryPatch): Promise<void> {
-  if (!isFirebaseConfigured || !db || !uid || uid.startsWith('local-')) return;
-  try {
-    const templeRef = doc(db, 'temples', uid);
-    await setDoc(
-      templeRef,
-      {
-        ...patch,
-        lastActiveAt: new Date().toISOString(),
-      },
-      { merge: true }
-    );
-  } catch (error) {
-    console.warn('[Firebase] 사찰 요약 상태 업데이트 실패:', error);
-  }
+  if (!isFirebaseConfigured || !db || auth?.currentUser?.uid !== uid || uid.startsWith('local-')) return;
+  const fields = {...patch, lastActiveAt: new Date().toISOString()};
+  const mergeFields = Object.keys(fields).flatMap(key => key === 'mdbStatus'
+    ? Object.keys(fields.mdbStatus ?? {}).map(field => 'mdbStatus.' + field)
+    : [key]);
+  await setDoc(doc(db, 'temples', uid), fields, { mergeFields });
 }
 
 /**

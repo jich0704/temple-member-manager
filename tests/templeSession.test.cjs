@@ -309,6 +309,16 @@ test('Firestore profile must belong to the verified account and requested temple
   assert.equal((await verifyAccount(creds, options)).electronicLabel, false);
   parent.features = { mapValue: { fields: { electronicLabel: { booleanValue: true } } } };
   assert.equal((await verifyAccount(creds, options)).electronicLabel, true);
+  for (const status of [
+    { creationPending: { booleanValue: true } }, { deletionPending: { booleanValue: true } },
+    { retired: { booleanValue: true } }, { accountDeletedAt: { timestampValue: '2026-01-01T00:00:00Z' } },
+    { templeDeletedAt: { timestampValue: '2026-01-01T00:00:00Z' } }, { kind: { stringValue: 'temple' } },
+  ]) {
+    await assert.rejects(verifyAccount(creds, { ...options, fetch: async (url, init) => {
+      const { fields } = await (await options.fetch(url, init)).json();
+      return Response.json({fields: {...fields, ...status}});
+    }}), /비활성화/);
+  }
   for (const patch of [{ uid: 'other' }, { templeId: 'b' }, { local: true }]) {
     await assert.rejects(verifyAccount({ ...creds, ...patch }, options));
   }
@@ -474,4 +484,96 @@ test('temporary profile failure allows verification retry with the same Firebase
   assert.equal(watchers, 1);
   second();
   assert.equal(watchers, 0);
+});
+
+test('Spark reissue replaces the signed-out store before routing, approval and listeners', async () => {
+  const ts = require('typescript');
+  const {outputText} = ts.transpileModule(fs.readFileSync(path.join(__dirname,'../src/service/firebaseSyncService.ts'),'utf8'),
+    {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}});
+  for (const mode of ['active','denied','inactive','deleted']) {
+    let observe, resets = 0;
+    const api = {}, states = [], watched = [], writes = [];
+    const user = uid => ({uid, getIdTokenResult:async()=>({claims:{}})});
+    const auth = {currentUser:user('old')};
+    const config = {auth,db:{id:1},isFirebaseConfigured:true,sparkAccounts:true,
+      configureAuthPersistence:async()=>{},
+      resetSignedOutStore:async()=>{assert.equal(auth.currentUser,null);resets++;config.db={id:2};}};
+    const deps = {
+      './firebaseConfig':config,
+      './sparkAccounts':{resolveLogin:async db=>{assert.equal(db.id,2);return 'fixture@example.com';}},
+      'firebase/auth':{
+        onAuthStateChanged:(_,cb)=>{observe=cb;return ()=>{};},
+        signInWithEmailAndPassword:async()=>({user:auth.currentUser=user('new')}),
+        signOut:async()=>{auth.currentUser=null;}},
+      'firebase/firestore':{
+        doc:(db,path,id)=>({db,id}),
+        onSnapshot:ref=>{watched.push(ref.db.id);return ()=>{};},
+        setDoc:async ref=>writes.push(ref.db.id),
+        getDocFromServer:async ({id,db})=>{
+          if (id==='site' && db.id===2 && mode==='denied') throw Object.assign(new Error(),{code:'permission-denied'});
+          return {exists:()=>true,data:()=>id==='site'
+            ? (db.id===2 && mode==='deleted'?{templeDeletedAt:true}:{})
+            : {isActive:id==='old'||mode!=='inactive',templeId:'site'}};
+        }},
+    };
+    vm.compileFunction(outputText,['require','exports','window'])(name=>deps[name],api,new EventTarget());
+    const stop=api.observeTempleAuthState(state=>states.push(state.status));
+    try {
+      await observe(auth.currentUser);
+      assert.deepEqual(watched,[1,1]);
+      await api.logoutTempleAccount();
+      await observe(null);
+      const result=await api.loginTempleAccount('tester','fixture');
+      assert.equal(resets,1);
+      assert.equal(result.ok,mode==='active');
+      if (mode==='denied') assert.match(result.error,/권한/);
+      await observe(auth.currentUser);
+      assert.deepEqual(watched,mode==='active'?[1,1,2,2]:[1,1]);
+      assert.deepEqual(writes,mode==='active'?[2]:[]);
+      assert.equal(states.at(-1)==='authenticated',mode==='active');
+    } finally { stop(); }
+  }
+});
+
+test('Spark keeps both revocation listeners live without per-minute online document reads', async () => {
+  const ts = require('typescript');
+  const source = fs.readFileSync(path.join(__dirname, '../src/service/firebaseSyncService.ts'), 'utf8');
+  const {outputText} = ts.transpileModule(source, {
+    compilerOptions: {target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS},
+  });
+  const user = {uid:'member', getIdTokenResult:async()=>({claims:{}})};
+  const events = new EventTarget(), subscriptions = new Map(), states = [];
+  let login, tick, reads=0;
+  const deps = {
+    './firebaseConfig': {auth:{currentUser:user}, db:{}, isFirebaseConfigured:true, sparkAccounts:true},
+    'firebase/auth': {onAuthStateChanged: (_, cb) => {login=cb; return ()=>{};}},
+    'firebase/firestore': {
+      doc: (_, path, id)=>id,
+      getDocFromServer: async id=>{
+        reads++;
+        return {exists:()=>true,data:()=>id==='member'?{templeId:'group',isActive:true}:{kind:'temple'}};
+      },
+      onSnapshot: (id,cb)=>{subscriptions.set(id,cb);return ()=>subscriptions.delete(id);},
+    },
+  };
+  const api={};
+  vm.compileFunction(outputText,['require','exports','window','setInterval','clearInterval'])(
+    name=>deps[name],api,events,(cb,ms)=>{assert.equal(ms,60000); tick=cb;return 1;},()=>{tick=null;});
+  const stop=api.observeTempleAuthState(state=>states.push(state));
+  await login(user);
+  assert.equal(subscriptions.size,2);
+  const settle=()=>new Promise(resolve=>setImmediate(resolve));
+  for(let i=0;i<600;i++){tick();await settle();}
+  assert.equal(reads,42);
+  events.dispatchEvent(new Event('offline'));
+  assert.equal(states.at(-1).account.offline,true);
+  tick();
+  await settle();
+  assert.equal(reads,44);
+  assert.equal(states.at(-1).account.offline,false);
+  subscriptions.get('group')({metadata:{fromCache:false},exists:()=>true,data:()=>({templeDeletedAt:true})});
+  assert.equal(states.at(-1).status,'verification-error');
+  assert.equal(subscriptions.size,0);
+  assert.equal(tick,null);
+  stop();
 });

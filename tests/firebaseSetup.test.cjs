@@ -5,6 +5,14 @@ const os=require('node:os');
 const assert=require('node:assert/strict');
 const {spawnSync}=require('node:child_process');
 
+test('default CLI and setup select Spark rules without Functions',()=>{
+  const defaults=require('../firebase.json');
+  assert.deepEqual(defaults.firestore,require('../firebase.spark.json').firestore);
+  assert.equal(defaults.firestore.rules,'firestore.spark.rules');
+  assert.equal(defaults.functions,undefined);
+  assert.equal(require('../firebase.legacy.json').firestore.rules,'firestore.rules');
+});
+
 function simulate(t,project){
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'temple-setup-'));
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
@@ -18,6 +26,7 @@ function simulate(t,project){
     "const answers=['n','demo-temple',process.env.TEST_KEY,'demoAdmin','fake-$word&12','n'];",
     "const readline={createInterface:()=>({question:async()=>answers.shift(),close(){}})};",
     "function spawnSync(cmd,args,options){",
+    " if(args.includes('deploy') && (!args.includes('firebase.spark.json') || args.includes('functions')))throw Error('expected Spark rules only');",
     " if(args.includes('apps:list')) return {status:0,stdout:JSON.stringify({result:[{appId:'1:123:web:abc'}]})};",
     " if(args.includes('apps:sdkconfig'))return {status:0,stdout:JSON.stringify({result:{sdkConfig:{apiKey:'web',projectId:'demo-temple',appId:'1:123:web:abc',messagingSenderId:'123'}}})};",
     " if(args.includes('--master')){",

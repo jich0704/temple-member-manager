@@ -15,9 +15,30 @@ node_modules/
 /tmp/
 dist-ssr
 .env
+.env.*
+!.env.example
 *.local
 service-account*.json
 firebase-debug.log
+.firebase/
+gha-creds-*.json
+*.tsbuildinfo
+
+# Local temple data, Office exports and generated test workbooks
+*.mdb
+*.ldb
+*.accdb
+*.laccdb
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+/*.xls
+/*.xlsx
+/*.xlsm
+~$*
 
 # Editor directories and files
 .vscode/*

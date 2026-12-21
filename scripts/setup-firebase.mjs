@@ -131,6 +131,7 @@ async function main() {
       `VITE_FIREBASE_APP_ID=${cfg.appId || appId}`,
       '',
       'VITE_ENABLE_LOCAL_AUTH_BYPASS=false',
+      'VITE_SPARK_ACCOUNTS=true',
       '',
     ].join('\n');
 
@@ -138,20 +139,12 @@ async function main() {
     console.log('✅ .env 파일 자동 생성 완료');
 
     // 3. Firestore 보안 규칙 배포
-    console.log('\n3단계) Firestore 보안 규칙(firestore.rules)을 배포합니다...');
-    runCommand('npx', ['firebase-tools', 'deploy', '--only', 'firestore:rules', '--project', projectId]);
+    console.log('\n3단계) Spark용 Firestore 보안 규칙을 배포합니다...');
+    runCommand('npx', ['firebase-tools', 'deploy', '--config', 'firebase.spark.json', '--only', 'firestore:rules', '--project', projectId]);
     console.log('✅ Firestore 보안 규칙 배포 완료');
 
-    // 4. Cloud Functions 배포
-    console.log('\n4단계) Cloud Functions(마스터 계정 관리 API)를 배포합니다...');
-    if (!fs.existsSync(path.join(ROOT_DIR, 'functions', 'node_modules'))) {
-      runCommand('npm', ['install', '--prefix', 'functions']);
-    }
-    runCommand('npx', ['firebase-tools', 'deploy', '--only', 'functions', '--project', projectId, '--force']);
-    console.log('✅ Cloud Functions 배포 완료');
-
-    // 5. 운영 마스터 계정 생성
-    console.log('\n5단계) 운영 마스터 계정을 생성합니다.');
+    // 4. 운영 마스터 계정 생성
+    console.log('\n4단계) 운영 마스터 계정을 생성합니다.');
     const defaultKeyPath = findLatestServiceAccountJson(projectId);
     const keyPath = await ask(rl, '서비스 계정 JSON 키 경로', defaultKeyPath);
     if (!keyPath || !fs.existsSync(keyPath)) {
@@ -191,7 +184,7 @@ async function main() {
     console.log('Dropbox 자동 업데이트를 쓰는 현장은 다음 단계에서 n을 선택하고 production에서 배포하세요.');
 
     // 6. 선택: 운영 설치본(.exe) 즉시 빌드
-    const runBuild = await ask(rl, '\n6단계) 지금 바로 운영 Windows 설치 파일(npm run dist)을 빌드할까요? (y/n)', 'n');
+    const runBuild = await ask(rl, '\n5단계) 지금 바로 운영 Windows 설치 파일(npm run dist)을 빌드할까요? (y/n)', 'n');
     if (runBuild.toLowerCase() === 'y') {
       runCommand('npm', ['run', 'dist']);
       console.log('✅ release 폴더에 설치 파일 빌드 완료');

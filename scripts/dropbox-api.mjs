@@ -85,6 +85,7 @@ export async function refreshAccessToken({ appKey, appSecret, refreshToken }) {
   }
 
   const res = await fetch('https://api.dropboxapi.com/oauth2/token', {
+    signal: AbortSignal.timeout(15000),
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body,
@@ -98,6 +99,7 @@ export async function refreshAccessToken({ appKey, appSecret, refreshToken }) {
 
 async function dropboxRpc(accessToken, endpoint, payload) {
   const res = await fetch(`https://api.dropboxapi.com/2/${endpoint}`, {
+    signal: AbortSignal.timeout(30000),
     method: 'POST',
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -287,10 +289,11 @@ export async function pruneOldReleases(accessToken, folderPath, options = {}) {
   return { keptVersions, deletedVersions, deletedFiles, failedFiles, freedBytes };
 }
 
-export async function downloadSmallJson(accessToken, dropboxPath) {
+export async function downloadSmallJson(accessToken, dropboxPath, { withRevision = false } = {}) {
   // This endpoint only reads metadata. Never replay an upload or treat a lost connection as {}.
   const read = () => fetch('https://content.dropboxapi.com/2/files/download', {
     method: 'POST',
+    signal: AbortSignal.timeout(15000),
     headers: {
       Authorization: 'Bearer ' + accessToken,
       'Dropbox-API-Arg': dropboxApiArg({ path: dropboxPath }),
@@ -321,19 +324,25 @@ export async function downloadSmallJson(accessToken, dropboxPath) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('기존 업데이트 정보가 JSON 객체가 아니어서 덮어쓰기를 중단합니다.');
   }
+  if (withRevision) {
+    const rev = JSON.parse(res.headers.get('dropbox-api-result') || '{}').rev;
+    if (!rev) throw Error('Dropbox 파일 리비전 확인 실패');
+    return { data: parsed, rev };
+  }
   return parsed;
 }
 
-export async function uploadSmallFile(accessToken, dropboxPath, bufferOrString, { createOnly = false } = {}) {
+export async function uploadSmallFile(accessToken, dropboxPath, bufferOrString, { createOnly = false, revision } = {}) {
   const body = Buffer.isBuffer(bufferOrString) ? bufferOrString : Buffer.from(bufferOrString, 'utf8');
   const res = await fetch('https://content.dropboxapi.com/2/files/upload', {
     method: 'POST',
+    signal: AbortSignal.timeout(30000),
     headers: {
       Authorization: `Bearer ${accessToken}`,
       'Content-Type': 'application/octet-stream',
       'Dropbox-API-Arg': dropboxApiArg({
         path: dropboxPath,
-        mode: createOnly ? 'add' : 'overwrite',
+        mode: revision ? { '.tag': 'update', update: revision } : createOnly ? 'add' : 'overwrite',
         autorename: false,
         mute: true,
       }),
@@ -370,6 +379,7 @@ export async function uploadLargeFile(accessToken, localPath, dropboxPath, onPro
 
     if (isFirst) {
       const res = await fetch('https://content.dropboxapi.com/2/files/upload_session/start', {
+        signal: AbortSignal.timeout(120000),
         method: 'POST',
         headers: {
           Authorization: `Bearer ${accessToken}`,
@@ -390,6 +400,7 @@ export async function uploadLargeFile(accessToken, localPath, dropboxPath, onPro
 
     if (!isLast) {
       const res = await fetch('https://content.dropboxapi.com/2/files/upload_session/append_v2', {
+        signal: AbortSignal.timeout(120000),
         method: 'POST',
         headers: {
           Authorization: `Bearer ${accessToken}`,
@@ -411,6 +422,7 @@ export async function uploadLargeFile(accessToken, localPath, dropboxPath, onPro
     }
 
     const res = await fetch('https://content.dropboxapi.com/2/files/upload_session/finish', {
+      signal: AbortSignal.timeout(120000),
       method: 'POST',
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -523,7 +535,7 @@ export async function computeFileHashAndSize(filePath) {
 
 export async function verifyPublicManifest(manifestShareUrl, expectedVersion, expectedSize, platform = 'win') {
   const jsonDownloadUrl = dropboxDownloadUrl(manifestShareUrl, '.json').href;
-  const res = await fetch(jsonDownloadUrl, { cache: 'no-store', redirect: 'follow' });
+  const res = await fetch(jsonDownloadUrl, { cache: 'no-store', redirect: 'follow', signal:AbortSignal.timeout(15000) });
   const text = await res.text();
   if (!res.ok) {
     throw new Error(`공개 매니페스트 검증 실패 (HTTP ${res.status})`);
@@ -546,19 +558,25 @@ export async function verifyPublicManifest(manifestShareUrl, expectedVersion, ex
 
   const targetLink = platform === 'mac' ? target.dmgUrl || target.zipUrl : target.installerUrl;
   const targetExt = platform === 'mac' ? ['.dmg', '.zip'] : '.exe';
+  await verifyBinaryLink(targetLink, targetExt);
+  return data;
+}
+
+export async function verifyBinaryLink(targetLink, targetExt) {
   const binaryDownloadUrl = dropboxDownloadUrl(targetLink, targetExt).href;
   const binRes = await fetch(binaryDownloadUrl, {
     method: 'GET',
+    signal: AbortSignal.timeout(15000),
     headers: { Range: 'bytes=0-1' },
     cache: 'no-store',
     redirect: 'follow',
   });
-  if (!binRes.ok && binRes.status !== 206) {
+  await binRes.body?.cancel();
+  if (![200,206].includes(binRes.status)) {
     throw new Error(`공개 설치 파일 다운로드 검증 실패 (HTTP ${binRes.status})`);
   }
   const contentType = binRes.headers.get('content-type') || '';
   if (contentType.includes('text/html')) {
     throw new Error('설치 파일 링크가 바이너리가 아닌 HTML을 반환했습니다.');
   }
-  return data;
 }

@@ -1,0 +1,260 @@
+name: 현장별 업데이트
+on:
+  workflow_call:
+    inputs:
+      deployment:
+        type: string
+        required: true
+      platform:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  DEPLOYMENT_ID: ${{ inputs.deployment }}
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - id: identity
+        env:
+          FIREBASE_SITES_JSON: ${{ secrets.FIREBASE_SITES_JSON }}
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          FIREBASE_RULES_WIF_JSON: ${{ vars.FIREBASE_RULES_WIF_JSON }}
+        run: node scripts/publish-site.mjs identity
+
+  win:
+    runs-on: windows-latest
+    needs: validate
+    if: inputs.platform != 'mac'
+    outputs:
+      digest: ${{ steps.stage.outputs.digest }}
+      attempt: ${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: node --test tests/updateManifest.test.cjs tests/firebaseSetup.test.cjs tests/releaseSites.test.cjs tests/siteRules.test.cjs tests/sms.test.cjs tests/mdbSession.test.cjs tests/labelDelivery.test.cjs tests/memberData.test.cjs tests/labels.test.cjs
+      - id: stage
+        name: 설치 파일 준비
+        env:
+          SITE_STAGE: 'true'
+          FIREBASE_SITES_JSON: ${{ secrets.FIREBASE_SITES_JSON }}
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+        run: node scripts/release-sites.mjs --win
+
+  mac:
+    runs-on: macos-latest
+    needs: [validate, win]
+    if: always() && !cancelled() && needs.validate.result == 'success' && (needs.win.result == 'success' || needs.win.result == 'skipped') && inputs.platform != 'win'
+    outputs:
+      digest: ${{ steps.stage.outputs.digest }}
+      attempt: ${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: node --test tests/updateManifest.test.cjs tests/firebaseSetup.test.cjs tests/releaseSites.test.cjs tests/siteRules.test.cjs tests/sms.test.cjs tests/mdbSession.test.cjs tests/labelDelivery.test.cjs tests/memberData.test.cjs tests/labels.test.cjs
+      - id: stage
+        name: 설치 파일 준비
+        env:
+          SITE_STAGE: 'true'
+          FIREBASE_SITES_JSON: ${{ secrets.FIREBASE_SITES_JSON }}
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+        run: node scripts/release-sites.mjs --mac
+
+  publish:
+    needs: [validate, win, mac]
+    if: >-
+      always() && !cancelled() && needs.validate.result == 'success' &&
+      (inputs.platform == 'mac' || needs.win.result == 'success') &&
+      (inputs.platform == 'win' || needs.mac.result == 'success')
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - id: identity
+        env:
+          FIREBASE_SITES_JSON: ${{ secrets.FIREBASE_SITES_JSON }}
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          FIREBASE_RULES_WIF_JSON: ${{ vars.FIREBASE_RULES_WIF_JSON }}
+        run: node scripts/publish-site.mjs identity
+      - id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ steps.identity.outputs.provider }}
+          service_account: ${{ steps.identity.outputs.email }}
+          token_format: access_token
+          create_credentials_file: false
+          export_environment_variables: false
+      - id: prepare
+        name: 기존 규칙 및 Dropbox 리비전 확인
+        timeout-minutes: 10
+        env:
+          FIREBASE_SITES_JSON: ${{ secrets.FIREBASE_SITES_JSON }}
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+          RULES_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          WIN_DIGEST: ${{ needs.win.outputs.digest }}
+          MAC_DIGEST: ${{ needs.mac.outputs.digest }}
+          WIN_ATTEMPT: ${{ needs.win.outputs.attempt }}
+          MAC_ATTEMPT: ${{ needs.mac.outputs.attempt }}
+          SITE_PLATFORM: ${{ inputs.platform }}
+        run: node scripts/publish-site.mjs prepare
+      - uses: actions/upload-artifact@v4
+        id: backup
+        with:
+          name: recovery-${{ inputs.deployment }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/site-recovery.json
+          if-no-files-found: error
+          retention-days: 7
+      - id: publish
+        name: 기존 규칙 백업, 새 규칙 검증 및 업데이트 공개
+        timeout-minutes: 10
+        env:
+          FIREBASE_SITES_JSON: ${{ secrets.FIREBASE_SITES_JSON }}
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+          RULES_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          RECOVERY_ARTIFACT_ID: ${{ steps.backup.outputs.artifact-id }}
+          WIN_DIGEST: ${{ needs.win.outputs.digest }}
+          MAC_DIGEST: ${{ needs.mac.outputs.digest }}
+          WIN_ATTEMPT: ${{ needs.win.outputs.attempt }}
+          MAC_ATTEMPT: ${{ needs.mac.outputs.attempt }}
+          SITE_PLATFORM: ${{ inputs.platform }}
+        run: node scripts/publish-site.mjs publish
+      - name: 중단된 작업 복구
+        if: always() && steps.auth.outcome == 'success' && steps.publish.outcome != 'success'
+        timeout-minutes: 4
+        env:
+          FIREBASE_SITES_JSON: ${{ secrets.FIREBASE_SITES_JSON }}
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+          RULES_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: node scripts/publish-site.mjs recover
+
+  rescue:
+    needs: publish
+    if: always() && (needs.publish.result == 'failure' || needs.publish.result == 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@v5
+        with:
+          name: recovery-${{ inputs.deployment }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+      - id: identity
+        env:
+          FIREBASE_SITES_JSON: ${{ secrets.FIREBASE_SITES_JSON }}
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          FIREBASE_RULES_WIF_JSON: ${{ vars.FIREBASE_RULES_WIF_JSON }}
+        run: node scripts/publish-site.mjs identity
+      - id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ steps.identity.outputs.provider }}
+          service_account: ${{ steps.identity.outputs.email }}
+          token_format: access_token
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: 새 실행 서버에서 이전 규칙과 목록 복구
+        env:
+          FIREBASE_SITES_JSON: ${{ secrets.FIREBASE_SITES_JSON }}
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+          RULES_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: node scripts/publish-site.mjs rescue

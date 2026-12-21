@@ -63,8 +63,24 @@ function fixture(t, rows = [a, b], validate = () => {}, canSend = () => true, re
     t.mock.timers.tick(minutes * 60000);
     await tick();
   };
-  return { dir, session, requests, config, handlers, run, calls, replies, state, sms, dispose, history: handlers['get-sms-history'] };
+  return { ipc, dir, session, requests, config, handlers, run, calls, replies, state, sms, dispose, history: handlers['get-sms-history'] };
 }
+
+test('a failed online authorization reserves nothing, then a verified batch runs only once locally', async t => {
+  const f = fixture(t, [a]);
+  f.ipc.authorizeSms = async () => false;
+  await f.run();
+  assert.equal(f.state.lastAutoSmsRunDate, undefined);
+  assert.equal(fs.existsSync(path.join(f.dir,'auto-sms-log.json')), false);
+  const result = await f.handlers['send-sms'](null,{targets:[a],message:'test'});
+  assert.equal(result.success,false);
+  assert.equal(f.calls.length,0);
+  f.ipc.authorizeSms = async () => true;
+  f.replies.push(response(1,0));
+  await f.run(1);
+  await f.run(1);
+  assert.equal(f.calls.length,1);
+});
 
 test('a pending update blocks enabling the schedule but allows switching it off', async t => {
   const f = fixture(t);
@@ -158,6 +174,21 @@ test('legacy default and dedup records retained while custom templates remain un
   assert.equal(f.config.rules[0].template, legacy);
   f.config.rules[0].template = 'custom';
   assert.equal(f.handlers['get-auto-sms-config']().rules[0].template, 'custom');
+});
+
+test('legacy receipts and pending reservations override conflicting retry keys', async t => {
+  const f = fixture(t);
+  const log = {};
+  for (const member of [a,b]) {
+    log['A_'+member.인등번호+'__A_A_1week_2030-01'] = member===a?'accepted':{pending:true};
+    log[JSON.stringify(['A','lamp',member.인등번호,'A','','A','A','1week','2030-01'])] =
+      {retryDay:'2030-1-31',phone:member.phone};
+  }
+  fs.writeFileSync(path.join(f.dir,'auto-sms-log.json'),JSON.stringify(log));
+  f.state.lastAutoSmsRunDate='2030-1-31';
+  f.state.autoSmsRetryAt=1;
+  await f.run();
+  assert.equal(f.calls.length,0);
 });
 
 test('partial failures retry only the confirmed number, never a later addition', async t => {

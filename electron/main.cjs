@@ -11,6 +11,7 @@ const { readLegacyWindowState, projectStorageRoot } = require('./services/temple
 
 let windowStore;
 let mainWindow;
+let quitting = false;
 let closeTemple = () => {};
 const defaultWindowState = {
   width: 1400,
@@ -281,8 +282,36 @@ function createWindow() {
     win.maximize();
   }
 
-  win.on('close', () => saveWindowState(win));
   const sender = win.webContents;
+  // Give only the active dashboard a bounded chance to write its final summary.
+  let subscribed, waiting, fallback;
+  sender.ipc.on('summary-subscribe', (_, id) => { subscribed = id; });
+  sender.ipc.on('summary-unsubscribe', (_, id) => {
+    if (subscribed === id) subscribed = undefined;
+  });
+  function finishClose() {
+    if (!waiting || win.isDestroyed()) return;
+    clearTimeout(fallback);
+    waiting = subscribed = undefined;
+    if (quitting) app.quit();
+    else win.close();
+  }
+  sender.ipc.on('summary-finished', (_, id) => {
+    if (id === waiting) finishClose();
+  });
+  sender.on('did-start-navigation', ({ isMainFrame, isInPlace }) => {
+    if (isMainFrame && !isInPlace) subscribed = undefined;
+  });
+  win.on('close', event => {
+    saveWindowState(win);
+    if (!waiting && (!subscribed || sender.isDestroyed() || sender.isCrashed())) return;
+    event.preventDefault();
+    if (waiting) return;
+    waiting = subscribed;
+    fallback = setTimeout(finishClose, 2000);
+    try { sender.send('summary-close', waiting); }
+    catch { setImmediate(finishClose); }
+  });
   win.on('closed', () => closeTemple(sender));
   sender.on('did-start-navigation', ({ isMainFrame, isInPlace }) => {
     if (isMainFrame && !isInPlace) closeTemple(sender);
@@ -315,6 +344,8 @@ async function startApp() {
   const projectId = app.isPackaged ? require('../dist/temple-project.json') : env.VITE_FIREBASE_PROJECT_ID;
   const allowLocal = !app.isPackaged && env.VITE_ENABLE_LOCAL_AUTH_BYPASS === 'true';
   closeTemple = registerTempleSessions({
+    smsTransport: { projectId, fetch:net.fetch.bind(net), safeStorage:require('electron').safeStorage,
+      version:app.getVersion(), hostname:require('node:os').hostname() },
     ipcMain, root: app.isPackaged ? projectStorageRoot(root, projectId) : root,
     initialize: initializeStorage, mount: mountTemple, choose: chooseLegacyOwner,
     verify: account => verifyAccount(account, { projectId, allowLocal, fetch: net.fetch.bind(net) }),
@@ -390,7 +421,10 @@ async function startApp() {
 
   createWindow();
 
-  app.on('before-quit', () => closeTemple());
+  app.on('before-quit', () => {
+    quitting = true;
+    closeTemple();
+  });
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

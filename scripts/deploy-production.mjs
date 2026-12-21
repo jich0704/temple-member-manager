@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
@@ -27,84 +27,8 @@ function runNpm(args, options = {}) {
   }
 }
 
-function runNpx(args, options = {}) {
-  if (process.platform === 'win32') {
-    run('cmd.exe', ['/d', '/s', '/c', 'npx.cmd', ...args], options);
-  } else {
-    run('npx', args, options);
-  }
-}
-
 function readVersion() {
   return JSON.parse(readFileSync(path.resolve('package.json'), 'utf8')).version;
-}
-
-function readEnvValue(filePath, key) {
-  if (!existsSync(filePath)) return '';
-  const lines = readFileSync(filePath, 'utf8').split(/\r?\n/);
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const eq = trimmed.indexOf('=');
-    if (eq <= 0) continue;
-    if (trimmed.slice(0, eq).trim() !== key) continue;
-    let value = trimmed.slice(eq + 1).trim();
-    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-      value = value.slice(1, -1);
-    }
-    return value;
-  }
-  return '';
-}
-
-function resolveFirebaseProjectId() {
-  const envProject = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
-  if (envProject) return envProject;
-
-  const firebasercPath = path.resolve('.firebaserc');
-  if (existsSync(firebasercPath)) {
-    try {
-      const rc = JSON.parse(readFileSync(firebasercPath, 'utf8'));
-      const def = rc?.projects?.default;
-      if (typeof def === 'string' && def.trim()) return def.trim();
-    } catch {
-      // ignore invalid .firebaserc and fall back to env files
-    }
-  }
-
-  for (const envName of ['.env', '.env.development']) {
-    const projectId = readEnvValue(path.resolve(envName), 'VITE_FIREBASE_PROJECT_ID');
-    if (projectId) return projectId;
-  }
-  return '';
-}
-
-function deployFirebaseBackend(projectId) {
-  if (!projectId) {
-    throw new Error(
-      'Firebase 프로젝트 ID를 찾을 수 없습니다. .firebaserc 또는 .env(.env.development)에 VITE_FIREBASE_PROJECT_ID를 설정하세요.',
-    );
-  }
-
-  const functionsDir = path.resolve('functions');
-  const functionsNodeModules = path.join(functionsDir, 'node_modules');
-  if (existsSync(path.join(functionsDir, 'package.json')) && !existsSync(functionsNodeModules)) {
-    console.log('      functions/node_modules 가 없어 의존성을 먼저 설치합니다...');
-    const hasLock = existsSync(path.join(functionsDir, 'package-lock.json'));
-    runNpm([hasLock ? 'ci' : 'install'], { cwd: functionsDir });
-  }
-
-  console.log(`      대상 Firebase 프로젝트: ${projectId}`);
-  console.log('      배포 항목: firestore:rules, functions (Cloud Functions)');
-  try {
-    runNpx(['firebase-tools', 'deploy', '--only', 'firestore:rules,functions', '--project', projectId]);
-  } catch (err) {
-    throw new Error(
-      `Firebase 규칙/Functions 배포 실패: ${err?.message || err}\n` +
-        '먼저 "npx.cmd firebase-tools login" 으로 로그인되어 있는지 확인하세요. ' +
-        '(앱만 배포하려면 "--skip-firebase" 옵션을 사용하세요.)',
-    );
-  }
 }
 
 function previewNextVersion(current, bump) {
@@ -159,7 +83,7 @@ async function main() {
 
   const currentVersion = readVersion();
   const nextVersion = previewNextVersion(currentVersion, bump);
-  const firebaseProjectId = resolveFirebaseProjectId();
+
 
   console.log('');
   console.log('======================================================');
@@ -168,17 +92,14 @@ async function main() {
   console.log(`  현재 브랜치:   ${startBranch}`);
   console.log(`  버전 변경:     v${currentVersion} → v${nextVersion} (${bump})`);
   console.log(
-    `  Firebase 배포: ${skipFirebase ? '건너뜀 (--skip-firebase)' : `firestore:rules + functions (${firebaseProjectId || '미설정'})`}`,
+    skipFirebase ? '  앱 단독 배포 (기존 규칙 일치 확인)' : '  GitHub Actions에서 현장별 Spark 규칙 적용 및 검증',
   );
   console.log(
-    `  실행 순서:     main 최신화 → ${skipFirebase ? '' : 'Firebase 규칙·함수 배포 → '}버전 커밋·푸시 → production 머지·푸시 → GitHub Actions 자동 빌드`,
+    '  main 최신화 → 버전 커밋 → production 푸시 → 현장별 앱 준비 및 규칙 검증 후 공개',
   );
   console.log('');
 
   if (dryRun) {
-    if (!skipFirebase && !firebaseProjectId) {
-      throw new Error('Firebase 프로젝트 ID를 찾을 수 없습니다.');
-    }
     console.log('[dry-run] 사전 점검을 통과했습니다. 실제 변경 없이 종료합니다.');
     return;
   }
@@ -206,20 +127,12 @@ async function main() {
     }
     run('git', ['pull', '--ff-only', 'origin', 'main']);
 
-    // 4. Firebase Firestore 규칙 + Cloud Functions 선배포 (신규 앱이 호출할 백엔드를 먼저 반영)
-    if (skipFirebase) {
-      console.log('\n[3/6] --skip-firebase 옵션으로 Firebase 규칙/Functions 배포를 건너뜁니다.');
-    } else {
-      console.log('\n[3/6] Firebase Firestore 규칙 및 Cloud Functions 배포 중...');
-      deployFirebaseBackend(resolveFirebaseProjectId());
-    }
-
     // 5. 버전 업 + 커밋 + 푸시
     console.log(`\n[4/6] 버전 올리기 및 main 푸시 중 (${bump})...`);
     runNpm(['version', bump, '--no-git-tag-version']);
     const actualVersion = readVersion();
     run('git', ['add', 'package.json', 'package-lock.json']);
-    run('git', ['commit', '-m', `chore: release v${actualVersion}`]);
+    run('git', ['commit', '-m', `chore: release v${actualVersion}${skipFirebase ? ' [app-only]' : ''}`]);
     run('git', ['push', 'origin', 'main']);
 
     // 6. production 브랜치 머지 + 푸시 → GitHub Actions 자동 실행
@@ -253,12 +166,9 @@ async function main() {
 
     console.log('');
     console.log('======================================================');
-    console.log(`  v${actualVersion} production 배포 완료!`);
+    console.log(`  v${actualVersion} production 푸시 완료`);
     console.log('======================================================');
-    if (!skipFirebase) {
-      console.log('  - Firebase Firestore 규칙 및 Cloud Functions 배포 완료');
-    }
-    console.log('  - GitHub Actions에서 Windows + macOS 자동 빌드, Dropbox 업로드 및 구버전 정리(최신 2개 유지)가 시작되었습니다.');
+    console.log('  - 현장별 성공 및 원복 여부는 GitHub Actions에서 확인하세요.');
     console.log('  - 진행 상황 확인: https://github.com/jich0704/temple-member-manager/actions\n');
   } catch (err) {
     if (switched) {

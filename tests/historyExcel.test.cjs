@@ -226,7 +226,7 @@ test('full MDB replacement refuses an empty first import and retains the last li
 test('backup stops on an account change during either module loading or the member query', async () => {
   const react = {
     useRef: current => ({ current }), useState: v => [typeof v === 'function' ? v() : v, () => {}],
-    useCallback: fn => fn, useEffect: fn => { fn(); }, useMemo: fn => fn(),
+    useCallback: fn => fn, useEffect: fn => { fn(); }, useLayoutEffect: fn => { fn(); }, useMemo: fn => fn(),
   };
   for (const phase of ['import', 'query', 'incomplete', 'normal']) {
     let session = 'A', reads = 0, saves = 0;

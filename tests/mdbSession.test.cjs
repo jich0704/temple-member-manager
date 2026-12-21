@@ -8,10 +8,12 @@ const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 const createRepository = require('../electron/services/memberRepository.cjs');
 const { prepareUpdate, createParticipantUpdate } = require('../electron/services/participantUpdate.cjs');
+const { openQueue, assertReady } = require('../electron/services/memberJobs.cjs');
 
 // Mock both the packaged reader and the file system it watches. Only the test SQLite DB is real.
-function fixture(t, enabled = true) {
+function fixture(t, enabled = true, background = false) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mdb-test-'));
+  const writer = background ? openQueue(dir, 'write') : undefined;
   const db = createRepository(dir);
   db.upsertMdbRows([{ name: 'original', mdbReceiveMemberId: 5 }]);
   const settings = {
@@ -74,6 +76,7 @@ function fixture(t, enabled = true) {
   ])(mod, mockRequire, path.dirname(file),
     fn => (poll = fn), () => { poll = null; },
     (fn, ms) => ms > 10000 ? 'reader' : (next = fn), id => { if (id !== 'reader') next = null; });
+  state.writer = writer;
   state.mount = () => {
     state.dispose?.();
     state.dispose = mod.exports({ handle(key, fn) { state.handlers[key] = fn; } }, db, store, new EventEmitter(), {
@@ -82,7 +85,7 @@ function fixture(t, enabled = true) {
         if (state.block === 'autoSms') throw new Error('SMS settings write failed');
         state.autoSms = false;
       },
-    }, state.update);
+    }, state.update, writer);
   };
   state.tick = async () => {
     poll?.();
@@ -92,13 +95,86 @@ function fixture(t, enabled = true) {
     await new Promise(setImmediate);
   };
   state.mount();
-  t.after(() => {
+  t.after(async () => {
     state.dispose();
+    await writer?.close();
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
   return state;
 }
+
+test('full sync returns the applied intervals without exposing the MDB password', async t => {
+  const s = fixture(t, false);
+  const result = await s.handlers['sync-mdb-now'](null, {
+    filePath: 'new.mdb', enabled: false, password: 'fixture-only',
+    pollIntervalSeconds: 1, updateScanIntervalSeconds: 2,
+  });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(result.config, s.handlers['get-mdb-config']());
+  assert.equal(result.config.pollIntervalSeconds, 3);
+  assert.equal(result.config.updateScanIntervalSeconds, 30);
+  assert.equal(result.config.hasPassword, true);
+  assert.ok(!('password' in result.config));
+});
+
+test('background save includes commit time, blocks conflicting writes and preserves the restore point', async t => {
+  const s = fixture(t, false, true);
+  const revision = s.db.getRosterRevision().local;
+  const run = s.writer.run.bind(s.writer);
+  let release, entered;
+  const gate = new Promise(resolve => { release = resolve; });
+  const saving = new Promise(resolve => { entered = resolve; });
+  s.writer.run = async (method, ...args) => {
+    if (method === 'commitMdbFullSync') { entered(); await gate; }
+    return run(method, ...args);
+  };
+  const sync = s.handlers['sync-mdb-now'](null, { filePath: 'new.mdb', enabled: false });
+  await saving;
+  assert.equal(s.dispose.canSend(), false);
+  assert.throws(s.dispose.assertWritable, /저장/);
+  assert.equal(s.handlers['clear-mdb-data']().ok, false);
+  assert.equal(s.handlers['activate-excel-source'](null, [{ name: 'other' }]).ok, false);
+  assert.equal(s.db.loadAll()[0].name, 'original');
+  await new Promise(resolve => setTimeout(resolve, 45));
+  release();
+  const result = await sync;
+  assert.equal(result.ok, true, result.error);
+  assert.ok(result.elapsedMs >= 40);
+  assert.equal(s.settings.mdbSync.lastElapsedMs, result.elapsedMs);
+  assert.equal(s.events.at(-1).elapsedMs, result.elapsedMs);
+  assert.equal(s.db.getRosterRevision().local, revision + 1);
+  assert.equal(s.db.loadAll()[0].name, 'new');
+  const preview = s.db.getRestorePreview();
+  assert.equal(s.handlers['restore-previous-members'](null, preview.token).ok, true);
+  assert.equal(s.db.loadAll()[0].name, 'original');
+});
+
+test('cancel before background read starts keeps the replacement list', async t => {
+  const s = fixture(t, false, true);
+  const sync = s.handlers['sync-mdb-now'](null, { filePath: 'new.mdb' });
+  assert.throws(s.dispose.assertWritable, /동기화/);
+  assert.equal(s.handlers['activate-excel-source'](null, [{ name: 'replacement' }]).ok, true);
+  assert.equal((await sync).cancelled, true);
+  assert.doesNotThrow(s.dispose.assertWritable);
+  assert.equal(s.db.loadAll()[0].name, 'replacement');
+  assert.equal(s.calls.length, 0);
+});
+
+test('closing a writer drains the submitted commit before the same profile can reopen', async t => {
+  const s = fixture(t, false, true);
+  const cwd = path.dirname(s.db.dbPath);
+  await s.writer.run('beginMdbFullSync', 'pending');
+  await s.writer.run('stageMdbRows', 'pending', [{ name: 'next', mdbReceiveMemberId: 1 }]);
+  const job = s.writer.run('commitMdbFullSync', 'pending', { pendingConfig: 'pending' });
+  const closed = s.writer.close();
+  assert.throws(() => assertReady(cwd));
+  await assert.rejects(job, /세션/);
+  await closed;
+  assertReady(cwd);
+  assert.equal(s.db.getMeta('pendingMdbConfig'), 'pending');
+  assert.equal(s.db.loadAll()[0].name, 'next');
+});
 
 test('login catches existing edits before sending, corrections run without a second write', async t => {
   const s = fixture(t);

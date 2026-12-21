@@ -15,6 +15,7 @@ const DEFAULT_CONFIG = {
 
 const MAX_SYNC_ROWS = 500000;
 const MDB_SYNC_PAGE_SIZE = 2000;
+const MDB_FULL_PAGE_SIZE = 4000;
 const MDB_READER_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 const busyMessage = '문자 발송이 끝난 뒤 명단을 변경해 주세요.';
 
@@ -211,7 +212,7 @@ async function streamJetRows(config, { since, afterReceiveMemberId = 0, pageSize
       if (event.type === 'page') {
         await handlers.onPage?.(event, child);
       } else if (event.type === 'payments' && handlers.onPayments) {
-        handlers.onPayments(event.rows);
+        await handlers.onPayments(event.rows);
       } else if (event.type === 'complete') {
         complete = event;
       } else {
@@ -609,7 +610,12 @@ function getDateWithGrace(value, graceMs = 2 * 60 * 1000) {
   return new Date(date.getTime() - graceMs);
 }
 
-module.exports = function setupMdbService(ipcMain, memberRepository, settingsStore, app, restoreSafety, update) {
+module.exports = function setupMdbService(ipcMain, memberRepository, settingsStore, app, restoreSafety, update, writer) {
+  const write = (method, ...args) => writer ? writer.run(method, ...args) : memberRepository[method](...args);
+  let committing = false;
+  const assertWritable = () => {
+    if (committing) throw new Error('명단 저장이 끝난 뒤 다시 시도해 주세요.');
+  };
   let disposed = false;
   let syncTimer = null;
   let debounceTimer = null;
@@ -797,18 +803,19 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
         const readPayments = entries => {
           checkActive();
           if (!Array.isArray(entries)) throw new Error('MDB 납부 내역을 읽을 수 없습니다.');
-          memberRepository.stageMdbPayments(entries);
           paymentCount += entries.length;
+          return write('stageMdbPayments', entries);
         };
         const consume = (data, total) => {
           checkActive();
           const rows = normalizeRows(data);
           processed += rows.length;
           maxId = Math.max(maxId, getMaxReceiveMemberId(rows));
-          apply(rows, processed, total);
+          return apply(rows, processed, total);
         };
         if (hasMdbReader()) {
-          const complete = await streamMdbRows(config, { ...options, since: options.since ? formatAccessDate(options.since) : '', pageSize: MDB_SYNC_PAGE_SIZE }, {
+          const complete = await streamMdbRows(config, { ...options, since: options.since ? formatAccessDate(options.since) : '',
+            pageSize: manual ? MDB_FULL_PAGE_SIZE : MDB_SYNC_PAGE_SIZE }, {
             onChild: child => { activeMdbReader = child; },
             onPage: event => consume(event.rows, Number(event.total)),
             onPayments: options.since ? readPayments : undefined,
@@ -825,20 +832,22 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
           if (normalizeRows(result.rows).length !== Number(result.total)) {
             throw new Error('MDB 조회 건수가 일치하지 않습니다. 다시 동기화해 주세요.');
           }
-          consume(result.rows, Number(result.total));
-          if (options.since) readPayments(result.payments);
+          await consume(result.rows, Number(result.total));
+          if (options.since) await readPayments(result.payments);
         }
         return { processed, maxId };
       };
 
       if (manual) {
         const syncId = require('node:crypto').randomUUID();
-        memberRepository.beginMdbFullSync(syncId);
+        if (writer) await writer.run('beginMdbFullSync', syncId);
+        else memberRepository.beginMdbFullSync(syncId);
+        checkActive();
         let committed = false;
         try {
           let storageChecked = false;
           let rowCount = 0;
-          const full = await readRows({}, (rows, processed, total) => {
+          const full = await readRows({}, async (rows, processed, total) => {
             if (!storageChecked && rows.length && total && memberRepository.getStorageInfo) {
               const storage = memberRepository.getStorageInfo();
               if (storage?.availableBytes != null) {
@@ -850,7 +859,8 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
               }
               storageChecked = true;
             }
-            rowCount = memberRepository.stageMdbRows(syncId, rows);
+            rowCount = await write('stageMdbRows', syncId, rows);
+            checkActive();
             emitStatus({
               state: 'syncing', message: '데이터 읽는 중... (' + processed.toLocaleString() + ' / ' + total.toLocaleString() + '건)',
               rowCount: processed, error: '',
@@ -860,34 +870,49 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
           if (fs.statSync(config.filePath).mtimeMs !== initialMtime) {
             throw new Error('조회 중 MDB가 변경되어 기존 명단을 유지했습니다. 다시 시도해 주세요.');
           }
-          const elapsedMs = Date.now() - startedAt;
-          const syncedAt = new Date().toISOString();
+          const preparedAt = new Date().toISOString();
           const next = {
             ...config, maxReceiveMemberId: full.maxId, lastUpdateScanAt: scanStartedAt,
-            lastFullSyncAt: syncedAt, lastSyncAt: syncedAt, lastRowCount: rowCount, lastElapsedMs: elapsedMs,
+            lastFullSyncAt: preparedAt, lastSyncAt: preparedAt, lastRowCount: rowCount, lastElapsedMs: 0,
           };
           if (restoreSafety?.isSending()) throw new Error(busyMessage);
           const pauseSms = !!restoreSafety && !sameMdbSource(active, config);
           settingsStore.set('mdbPending', { id: syncId, config: next });
           update?.beforeChange();
-          rowCount = memberRepository.commitMdbFullSync(syncId, {
-            pendingConfig: syncId, pauseSms,
-          });
+          committing = true;
+          emitStatus({ state: 'syncing', message: '직전 명단 보관 및 새 명단 저장 중...', canSend: false });
+          try {
+            rowCount = await write('commitMdbFullSync', syncId, { pendingConfig: syncId, pauseSms });
+          } catch (error) {
+            // The worker might have exited after COMMIT but before replying.
+            if (disposed || memberRepository.getMeta('pendingMdbConfig') !== syncId) throw error;
+            rowCount = memberRepository.count();
+          }
           committed = true;
+          checkActive();
+          if (writer) memberRepository.recordWorkerCommit();
+          const elapsedMs = Date.now() - startedAt;
+          const syncedAt = new Date().toISOString();
           pendingConfig = syncId;
           restorePending = pauseSms || Boolean(update?.pending());
           let warning;
-          try { finishChanges(); update?.replaced(); } catch { warning = recoveryMessage; }
+          try {
+            settingsStore.set('mdbPending', { id: syncId, config: {
+              ...next, lastFullSyncAt: syncedAt, lastSyncAt: syncedAt, lastElapsedMs: elapsedMs,
+            } });
+            finishChanges();
+            update?.replaced();
+          } catch { warning = recoveryMessage; }
           restartPolling(initialMtime);
           emitStatus({
             state: warning ? 'error' : 'idle', message: warning || 'MDB 동기화 완료: ' + rowCount.toLocaleString() + '건',
             rowCount, syncedAt, elapsedMs, error: warning || '',
           });
-          return { ok: true, warning, autoSmsPaused: pauseSms, rowCount, sourceRows: full.processed, total: full.processed, incremental: false, elapsedMs, syncedAt, maxReceiveMemberId: full.maxId };
+          return { ok: true, warning, config: toPlainConfig(next), autoSmsPaused: pauseSms, rowCount, sourceRows: full.processed, total: full.processed, incremental: false, elapsedMs, syncedAt, maxReceiveMemberId: full.maxId };
         } finally {
           if (!committed && !disposed) {
-            memberRepository.discardMdbFullSync(syncId);
-            if (settingsStore.get('mdbPending')?.id === syncId) {
+            await write('discardMdbFullSync', syncId);
+            if (!disposed && settingsStore.get('mdbPending')?.id === syncId) {
               try { settingsStore.delete('mdbPending'); } catch { /* DB 표식이 없으므로 재시작 시 무시 */ }
             }
           }
@@ -901,9 +926,10 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
       }
       const scan = catchUpRequired || shouldRunUpdateScan(config);
       let incoming, correction, paymentChanges;
-      memberRepository.beginMdbDelta();
+      await write('beginMdbDelta');
+      checkActive();
       try {
-        const stage = rows => memberRepository.stageMdbDelta(rows);
+        const stage = rows => write('stageMdbDelta', rows);
         incoming = await readRows({ afterReceiveMemberId: watermark }, stage);
         checkActive();
         correction = scan ? await readRows({ since }, stage) : null;
@@ -911,11 +937,14 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
         if (fs.statSync(config.filePath).mtimeMs !== initialMtime) {
           throw new Error('조회 중 MDB가 변경되어 기존 명단을 유지했습니다. 다음 감지 주기에 다시 시도합니다.');
         }
-        paymentChanges = memberRepository.commitMdbDelta(scan);
+        committing = true;
+        paymentChanges = await write('commitMdbDelta', scan);
         autoChanged = Boolean(incoming.processed || correction?.processed || paymentChanges);
+        if (writer && autoChanged && !disposed) memberRepository.recordWorkerCommit();
       } finally {
-        if (!disposed) memberRepository.discardMdbDelta();
+        if (!disposed) await write('discardMdbDelta');
       }
+      checkActive();
       const elapsedMs = Date.now() - startedAt;
       const syncedAt = new Date().toISOString();
       const rowCount = memberRepository.count();
@@ -951,6 +980,7 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
       emitStatus({ state: 'error', message, error: message, autoChanged });
       return { ok: false, error: message };
     } finally {
+      committing = false;
       isSyncing = false;
       // 엑셀 교체나 초기화가 진행 중인 읽기를 무효화한 경우, 새 명단의 발송 상태를 다시 알린다.
       if (!disposed && stale()) emitStatus({ state: lastStatus.state, canSend: canSend() });
@@ -1092,6 +1122,7 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
   }));
 
   const disconnect = (commit, message, restoring = false) => {
+    if (committing) return { ok: false, error: '명단 저장이 끝난 뒤 다시 시도해 주세요.' };
     if (update?.status().state === 'checking') return { ok: false, error: '업데이트 검사가 끝난 뒤 명단을 변경해 주세요.' };
     if (restoreSafety?.isSending()) return { ok: false, error: busyMessage };
     // 삭제·엑셀 교체와 해제 표식을 같은 트랜잭션에서 저장한다. 이후 설정 저장이
@@ -1116,7 +1147,10 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
     emitStatus({ state: warning ? 'error' : 'idle', message: warning || message, rowCount: count, syncedAt: '', error: warning || '' });
     return restoring ? { ok: true, warning, count } : { ok: true, warning };
   };
-  ipcMain.handle('get-restore-preview', () => memberRepository.getRestorePreview());
+  ipcMain.handle('get-restore-preview', () => {
+    assertWritable();
+    return memberRepository.getRestorePreview();
+  });
   ipcMain.handle('restore-previous-members', (_, token) => {
     if (isSyncing) return { ok: false, error: 'MDB 동기화가 끝난 뒤 명단을 다시 확인해 주세요.' };
     if (!restoreSafety || restoreSafety.isSending()) {
@@ -1136,6 +1170,7 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
   });
 
   ipcMain.handle('clear-mdb-sync-logs', () => {
+    assertWritable();
     update?.beforeChange();
     return memberRepository.clearMdbSyncLogs();
   });
@@ -1148,6 +1183,11 @@ module.exports = function setupMdbService(ipcMain, memberRepository, settingsSto
   };
 
   dispose.canSend = canSend;
+  dispose.assertWritable = () => {
+    assertWritable();
+    // A manual edit during staging could be silently replaced by the incoming rows.
+    if (isSyncing) throw new Error('MDB 동기화가 끝난 뒤 회원을 변경해 주세요.');
+  };
   dispose.restorePending = () => restorePending;
   if (update?.pending()) void checkUpdate();
   else restartPolling();

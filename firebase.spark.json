@@ -1,0 +1,8 @@
+{
+  "firestore": {"rules": "firestore.spark.rules"},
+  "emulators": {
+    "auth": {"host": "127.0.0.1", "port": 19127},
+    "firestore": {"host": "127.0.0.1", "port": 18127},
+    "ui": {"enabled": false}
+  }
+}

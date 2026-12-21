@@ -13,6 +13,8 @@ async function invoke(channel, ...args) {
 contextBridge.exposeInMainWorld('api', {
   electronicLabelEnabled: () => invoke('electronic-label-enabled'),
   refreshLabelAccess: token => invoke('refresh-label-access', token),
+  replyPcCheck: checkId => invoke('reply-pc-check', checkId),
+  refreshSmsToken: token => invoke('refresh-sms-token', token),
   labelConfig: () => invoke('label-config'),
   getLabelDesign: () => invoke('label-design'),
   saveLabelDesign: (design,template) => invoke('save-label-design',design,template),
@@ -25,6 +27,20 @@ contextBridge.exposeInMainWorld('api', {
   stopLabelQueue: () => invoke('stop-label-queue'),
   cancelLabelRecovery: () => invoke('cancel-label-recovery'),
   sessionId: () => lease,
+  onSummaryClose: finish => {
+    const id = lease;
+    const listener = async (_event, session) => {
+      if (!id || session !== id || id !== lease) return;
+      try { await finish(); }
+      finally { ipcRenderer.send('summary-finished', id); }
+    };
+    ipcRenderer.on('summary-close', listener);
+    ipcRenderer.send('summary-subscribe', id);
+    return () => {
+      ipcRenderer.removeListener('summary-close', listener);
+      ipcRenderer.send('summary-unsubscribe', id);
+    };
+  },
   openTemple: async (account) => {
     const id = crypto.randomUUID();
     pending = id;
@@ -45,7 +61,7 @@ contextBridge.exposeInMainWorld('api', {
     return id ? ipcRenderer.invoke('close-temple', id) : Promise.resolve();
   },
   addMembers: (data) => invoke('add-members', data), // 멤버 추가
-  deleteMembers: (data) => invoke('delete-members', data), // 멤버 삭제
+  deleteMembers: (data, options) => invoke('delete-members', data, options), // 멤버 삭제
   loadMembers: () => invoke('load-members'), // 멤버 불러오기
   sendSMS: (payload) => invoke('send-sms', payload), // SMS 발송처리(?)
   setSolapiSession: (credentials) => invoke('set-solapi-session', credentials),
@@ -64,6 +80,9 @@ contextBridge.exposeInMainWorld('api', {
   },
   clearSmsHistory: () => invoke('clear-sms-history'),
   getAutoSmsConfig: () => invoke('get-auto-sms-config'),
+  autoSmsPc: () => invoke('auto-sms-pc'),
+  pauseAutoSms: () => invoke('pause-auto-sms'),
+  restoreAutoSmsPc: expected => invoke('restore-auto-sms-pc',expected),
   saveAutoSmsConfig: (config) => invoke('save-auto-sms-config', config),
   selectMdbFile: () => invoke('select-mdb-file'),
   getMdbConfig: () => invoke('get-mdb-config'),

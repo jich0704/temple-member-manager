@@ -87,6 +87,9 @@ module.exports = function setupSmsService(ipcMain, getSolapiSession, app, valida
   ipcMain.handle('clear-sms-history', () => clearSmsHistory());
   ipcMain.handle('get-solapi-balance', async (_, { apiKey, apiSecret }) => {
     try {
+      if (ipcMain.authorizeSms && !await ipcMain.authorizeSms()) {
+        return { success: false, error: '인터넷 연결과 사찰 권한을 확인해 주세요.' };
+      }
       const messageService = new SolapiMessageService(apiKey, apiSecret);
       const result = await messageService.getBalance();
       return { success: true, balance: result };
@@ -159,6 +162,10 @@ module.exports = function setupSmsService(ipcMain, getSolapiSession, app, valida
         let errorMsg;
         let outcome = { deliveryStatus: 'failed', successCount: 0, failedCount: 0, failedTargets: [] };
         if (messages.length) {
+          if (ipcMain.authorizeSms) {
+            if (!await ipcMain.authorizeSms()) throw new Error('발송 보류 · 인터넷 연결과 사찰 권한을 확인해 주세요.');
+            ensureCurrent(selected);
+          }
           if (imageBase64) {
             if (!fileId) {
               const image = createTemporaryMmsImage(imageBase64);
@@ -166,6 +173,7 @@ module.exports = function setupSmsService(ipcMain, getSolapiSession, app, valida
               const service = new SolapiMessageService(settings.solapiApiKey, settings.solapiApiSecret);
               fileId = (await service.uploadFile(image.filePath, 'MMS'))?.fileId;
               if (!fileId) throw new Error('이미지 업로드에 실패했습니다.');
+              if (ipcMain.authorizeSms && !await ipcMain.authorizeSms()) throw new Error('발송 보류 · 인터넷 연결과 사찰 권한을 확인해 주세요.');
             }
             for (const msg of messages) Object.assign(msg, { imageId: fileId, subject: '\u200B', type: 'MMS' });
           }

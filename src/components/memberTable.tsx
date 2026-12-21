@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useRef, type CSSProperties } from 'react';
+import { useState, useMemo, useEffect, useLayoutEffect, useRef, type CSSProperties } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -50,8 +50,11 @@ interface Props {
   currentPage: number;
   itemsPerPage: number;
   isLoading?: boolean;
+  pageFailed: boolean;
+  onRetry: () => void;
   sortConfig: { key: string; direction: 'asc' | 'desc' } | null;
   searchQuery?: string;
+  searchResetId?: number;
   filterResetKey?: string;
   onPageChange: (page: number) => void;
   onItemsPerPageChange: (val: number) => void;
@@ -65,8 +68,8 @@ interface Props {
 }
 
 const MemberTable = ({ 
-  members, totalCount, totalPages, currentPage, itemsPerPage, isLoading = false, sortConfig,
-  searchQuery = '', filterResetKey = '',
+  members, totalCount, totalPages, currentPage, itemsPerPage, isLoading = false, pageFailed, onRetry, sortConfig,
+  searchQuery = '', searchResetId = 0, filterResetKey = '',
   onPageChange, onItemsPerPageChange, onSortChange, onSearchChange,
   onDeleteMembers, onSendSelected, labelItems, onOpenLabel, settings
 }: Props) => {
@@ -74,19 +77,22 @@ const MemberTable = ({
   const [selectedMembers, setSelectedMembers] = useState<Map<string, Member>>(new Map());
   const [modalState, setModalState] = useState<{ isOpen: boolean; title: string; message: string; onConfirm: () => void } | null>(null);
   const [localSearch, setLocalSearch] = useState(searchQuery);
-  const isFirstSearchMount = useRef(true);
+  const actionsDisabled = isLoading || pageFailed || localSearch !== searchQuery;
+  const searchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  // 외부(카드 클릭 등)에서 searchQuery가 초기화되면 입력창도 동기화
+  // 검색어가 아직 부모에 전달되지 않았어도 카드 선택 시 예약된 조회를 취소한다.
   useEffect(() => {
+    clearTimeout(searchTimer.current);
     setLocalSearch(searchQuery);
-  }, [searchQuery]);
+    return () => clearTimeout(searchTimer.current);
+  }, [searchQuery, searchResetId]);
 
   // 페이지 이동은 선택을 유지하고, 명단 교체나 필터 변경 시 삭제 확인도 취소한다.
-  useEffect(() => {
+  useLayoutEffect(() => {
     setSelectedMembers(new Map());
     setModalState(null);
-  }, [filterResetKey]);
+  }, [filterResetKey, pageFailed]);
 
   // 페이지/데이터 바뀔 때 스크롤 최상단으로
   useEffect(() => {
@@ -95,19 +101,16 @@ const MemberTable = ({
     }
   }, [currentPage, itemsPerPage, isLoading]);
 
-  // Debounce search (초기 마운트 시 불필요한 호출 방지)
-  useEffect(() => {
-    if (isFirstSearchMount.current) {
-      isFirstSearchMount.current = false;
-      return;
+  function handleSearch(value: string) {
+    clearTimeout(searchTimer.current);
+    setLocalSearch(value);
+    if (value !== searchQuery) {
+      // Clear immediately, before the debounced query reaches the dashboard.
+      setSelectedMembers(new Map());
+      setModalState(null);
+      searchTimer.current = setTimeout(() => onSearchChange(value), 160);
     }
-    if (localSearch === searchQuery) return;
-    const timer = setTimeout(() => {
-      onSearchChange(localSearch);
-    }, 300);
-    return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [localSearch]);
+  }
 
   // 컬럼 설정 (기본적으로 모든 키를 표시하되 관리에 필요한 이름, 전화번호 우선)
   // 실제 엑셀 데이터의 키 값들을 동적으로 추출
@@ -219,7 +222,7 @@ const MemberTable = ({
       message: `선택한 ${selectedMembers.size}명의 회원을 삭제하시겠습니까?`,
       onConfirm: () => {
         onDeleteMembers(Array.from(selectedMembers.values()));
-        setSelectedMembers(new Map());
+        // A successful deletion changes filterResetKey. Keep the selection if the DB is busy.
         setModalState(null);
       }
     });
@@ -239,7 +242,7 @@ const MemberTable = ({
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 lg:px-6 lg:py-4 border-b bg-white">
         <div className="flex flex-wrap items-center gap-2 lg:gap-4">
           <div className="flex items-center gap-2">
-            <Checkbox disabled={isLoading} checked={isAllSelected} onCheckedChange={handleSelectAll} />
+            <Checkbox disabled={actionsDisabled} checked={isAllSelected} onCheckedChange={handleSelectAll} />
             <span className="text-sm font-medium text-gray-500">전체 선택</span>
           </div>
           {selectedMembers.size > 0 && (
@@ -247,7 +250,7 @@ const MemberTable = ({
               <Button 
                 variant="secondary" 
                 size="sm" 
-                disabled={isLoading}
+                disabled={actionsDisabled}
                 onClick={() => {
                   if (onSendSelected) {
                     onSendSelected(Array.from(selectedMembers.values()));
@@ -257,7 +260,7 @@ const MemberTable = ({
               >
                 선택 회원 문자 발송
               </Button>
-              <Button variant="destructive" size="sm" disabled={isLoading} onClick={handleDeleteSelected} className="gap-2">
+              <Button variant="destructive" size="sm" disabled={actionsDisabled} onClick={handleDeleteSelected} className="gap-2">
                 <Trash2 className="h-4 w-4" /> 선택 삭제
               </Button>
             </div>
@@ -269,7 +272,7 @@ const MemberTable = ({
             placeholder="이름 또는 전화번호 검색..." 
             value={localSearch}
             className="h-9 px-3 text-sm border rounded-md min-w-[200px]"
-            onChange={(e) => setLocalSearch(e.target.value)}
+            onChange={(e) => handleSearch(e.target.value)}
           />
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -321,14 +324,8 @@ const MemberTable = ({
       <div ref={scrollRef} className="flex-1 overflow-auto relative">
         {/* 로딩 오버레이 */}
         {isLoading && (
-          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-white/70 backdrop-blur-[2px]">
-            <div className="flex flex-col items-center gap-3">
-              <div className="relative w-12 h-12">
-                <div className="absolute inset-0 rounded-full border-4 border-slate-200"></div>
-                <div className="absolute inset-0 rounded-full border-4 border-blue-500 border-t-transparent animate-spin"></div>
-              </div>
-              <span className="text-sm font-medium text-slate-500 animate-pulse">데이터 불러오는 중...</span>
-            </div>
+          <div role="status" className="absolute inset-0 z-20 flex items-center justify-center bg-white/80">
+            <span className="text-sm font-medium text-slate-600">데이터 불러오는 중...</span>
           </div>
         )}
         <div className="w-full" style={{ minWidth: tableGridStyle.minWidth }}>
@@ -367,10 +364,17 @@ const MemberTable = ({
             </div>
           </div>
 
-          {(!members || members.length === 0) ? (
-          <div className="flex h-[calc(100%-48px)] flex-col items-center justify-center text-muted-foreground bg-white">
-            <p className="mt-20">등록된 회원이 없습니다.</p>
-          </div>
+          {pageFailed ? (
+            <div role="alert" className="flex items-center justify-center gap-3 py-10 text-sm">
+              회원 명단을 불러오지 못했습니다.
+              <Button variant="outline" size="sm" onClick={onRetry} disabled={localSearch !== searchQuery}>다시 조회</Button>
+            </div>
+          ) : (!members || members.length === 0) ? (
+            !isLoading && (
+              <div className="flex h-[calc(100%-48px)] flex-col items-center justify-center text-muted-foreground bg-white">
+                <p className="mt-20">등록된 회원이 없습니다.</p>
+              </div>
+            )
         ) : (
           <div className="bg-white">
             {paginatedMembers.map((m) => {
@@ -385,7 +389,7 @@ const MemberTable = ({
                   style={tableGridStyle}
                 >
                   <div className="flex items-center">
-                    <Checkbox checked={isSelected} onCheckedChange={() => handleSelectOne(m)} />
+                    <Checkbox disabled={actionsDisabled} checked={isSelected} onCheckedChange={() => handleSelectOne(m)} />
                   </div>
 
                   {/* 동적 컬럼 데이터 렌더링 */}
@@ -421,6 +425,7 @@ const MemberTable = ({
                     <Button
                       size="icon"
                       variant="ghost"
+                      disabled={actionsDisabled}
                       className="h-8 w-8 text-blue-500 hover:bg-blue-50"
                       onClick={(e) => {
                         e.stopPropagation();
@@ -432,6 +437,7 @@ const MemberTable = ({
                     <Button
                       variant="ghost"
                       size="icon"
+                      disabled={actionsDisabled}
                       className="h-8 w-8 text-red-400 hover:bg-red-50 hover:text-red-500"
                       onClick={(e) => {
                         e.stopPropagation();
@@ -461,7 +467,7 @@ const MemberTable = ({
       {totalPages > 0 && (
         <div className="px-3 py-2 lg:px-6 lg:py-4 border-t bg-gray-50/50 flex flex-wrap items-center justify-between gap-2">
           <div className="text-sm text-gray-500">
-            총 <span className="font-semibold text-gray-700">{totalCount}</span>명 중 {(currentPage - 1) * itemsPerPage + 1}-{Math.min(currentPage * itemsPerPage, totalCount)} 표시
+            총 <span className="font-semibold text-gray-700">{totalCount}</span>명{!isLoading && currentPage <= totalPages && <> 중 {(currentPage - 1) * itemsPerPage + 1}-{Math.min(currentPage * itemsPerPage, totalCount)} 표시</>}
           </div>
           <div className="ml-auto flex items-center gap-2 lg:gap-4">
             <Button variant="outline" size="sm" onClick={() => handlePageChange(currentPage - 1)} disabled={currentPage === 1}>

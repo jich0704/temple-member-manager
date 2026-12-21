@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const { randomUUID } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
+const phoneDigits = "replace(replace(replace(replace(phone, '-', ''), ' ', ''), '(', ''), ')', '')";
 
 function asText(value) {
   if (value === null || value === undefined) return '';
@@ -123,6 +124,14 @@ function createMemberRepository(userDataPath) {
     CREATE INDEX IF NOT EXISTS idx_members_phone ON members(phone);
     CREATE INDEX IF NOT EXISTS idx_members_updated ON members(updated_at);
     CREATE INDEX IF NOT EXISTS idx_members_shindo_number ON members(CAST(json_extract(data_json, '$.신도번호') AS INTEGER));
+    -- Keep substring matching, including household head, without parsing every
+    -- member JSON. The leading fields match the default list order exactly.
+    CREATE INDEX IF NOT EXISTS idx_member_page_v1 ON members(
+      CAST(json_extract(data_json, '$.신도번호') AS INTEGER) DESC,
+      json_extract(data_json, '$.신도번호') DESC, id DESC,
+      location_name, last_payment_month, name, phone, json_extract(data_json, '$.대주'),
+      ${phoneDigits}
+    ) WHERE deleted = 0;
     CREATE INDEX IF NOT EXISTS idx_sync_logs_timestamp ON mdb_sync_logs(timestamp);
     CREATE INDEX IF NOT EXISTS idx_mdb_sync_staging_sync_id ON mdb_sync_staging(sync_id);
   `);
@@ -478,6 +487,12 @@ function createMemberRepository(userDataPath) {
       return { local: rosterRevision, external: db.prepare('PRAGMA data_version').get().data_version };
     },
 
+    // Label edit tokens also include this session's revision. Another connection
+    // changes data_version, but does not advance the local token by itself.
+    recordWorkerCommit() {
+      rosterRevision++;
+    },
+
     getRestorePreview() {
       restorePreview = null;
       return restoreTransaction(() => {
@@ -577,12 +592,12 @@ function createMemberRepository(userDataPath) {
       
       if (search) {
         // Keep the displayed name and household head searchable independently.
-        const term = '%' + search + '%';
-        whereClause += " AND (name LIKE ? OR phone LIKE ? OR json_extract(data_json, '$.대주') LIKE ?";
+        const term = '%' + search.replace(/[!%_]/g, '!$&') + '%';
+        whereClause += " AND (name LIKE ? ESCAPE '!' OR phone LIKE ? ESCAPE '!' OR json_extract(data_json, '$.대주') LIKE ? ESCAPE '!'";
         params.push(term, term, term);
         const digits = search.replace(/[ ()-]/g, '');
         if (/^[0-9]+$/.test(digits)) {
-          whereClause += " OR replace(replace(replace(replace(phone, '-', ''), ' ', ''), '(', ''), ')', '') LIKE ?";
+          whereClause += ` OR ${phoneDigits} LIKE ?`;
           params.push('%' + digits + '%');
         }
         whereClause += ')';
@@ -612,11 +627,19 @@ function createMemberRepository(userDataPath) {
       const sortParams = isDefaultMemberNumberSort || sortByMonth ? [] : [sortKey, sortKey, sortKey, sortKey];
       const sqlParams = [...params, ...sortParams, limit, (page - 1) * limit];
       
-      const countSql = `SELECT COUNT(*) as count FROM members ${whereClause}`;
-      const totalCount = Number(db.prepare(countSql).get(...params).count || 0);
-      
-      const dataSql = `SELECT id, data_json FROM members ${whereClause} ${orderBy} LIMIT ? OFFSET ?`;
-      const rows = db.prepare(dataSql).all(...sqlParams);
+      const source = 'members INDEXED BY idx_member_page_v1';
+      const countSql = `SELECT COUNT(*) as count FROM ${source} ${whereClause}`;
+      const dataSql = `SELECT id, data_json FROM ${source} ${whereClause} ${orderBy} LIMIT ? OFFSET ?`;
+      // The writer can finish a replacement between count and page queries.
+      // Pin both to the same WAL snapshot.
+      let totalCount, rows;
+      db.exec('BEGIN');
+      try {
+        totalCount = Number(db.prepare(countSql).get(...params).count || 0);
+        rows = totalCount ? db.prepare(dataSql).all(...sqlParams) : [];
+      } finally {
+        db.exec('ROLLBACK');
+      }
       
       return {
         members: rows.map(row => toStoredMember(JSON.parse(row.data_json), row.id)),
@@ -799,13 +822,14 @@ function createMemberRepository(userDataPath) {
       });
     },
 
-    deleteMembers(items) {
+    deleteMembers(items, { summaryOnly = false } = {}) {
       return withTransaction(() => {
+        let deleted = 0;
         for (const item of items) {
           const id = typeof item === 'object' && item !== null ? item.index : item;
-          if (id !== undefined && id !== null) deleteById.run(Number(id));
+          if (id !== undefined && id !== null) deleted += deleteById.run(Number(id)).changes;
         }
-        return this.loadAll();
+        return summaryOnly ? { blocked: false, deleted } : this.loadAll();
       });
     },
 

@@ -6,8 +6,10 @@ import {
   setPersistence,
   type Auth,
 } from 'firebase/auth';
-import { getFirestore, type Firestore } from 'firebase/firestore';
+import { getFirestore, terminate, type Firestore } from 'firebase/firestore';
 import { getFunctions, type Functions } from 'firebase/functions';
+
+export const sparkAccounts = import.meta.env.VITE_SPARK_ACCOUNTS !== 'false';
 
 export const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY || '',
@@ -46,14 +48,26 @@ if (isFirebaseConfigured) {
   try {
     app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
     auth = getAuth(app);
-    db = getFirestore(app);
-    functions = getFunctions(app, 'asia-northeast3');
+    db = createStore(app);
+    if (!sparkAccounts) functions = getFunctions(app, 'asia-northeast3');
   } catch (error) {
     console.error('[Firebase] 초기화 실패:', error);
   }
 }
 
 export { app, auth, db, functions };
+
+function createStore(project: FirebaseApp) {
+  return getFirestore(project);
+}
+
+// 로그아웃한 사용자의 실시간 조회 상태를 새 UID에 재사용하지 않는다.
+export async function resetSignedOutStore(): Promise<void> {
+  if (!sparkAccounts || !app || !db || !auth || auth.currentUser) return;
+  const previous = db;
+  await terminate(previous);
+  if (db === previous) db = createStore(app);
+}
 
 /** Firebase 인증 토큰의 유지 범위를 '로그인 상태 유지' 선택과 일치시킨다. */
 export async function configureAuthPersistence(rememberMe: boolean): Promise<void> {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Member, Settings } from '../types/member';
 
 const ALL_LOCATION = '전체';
@@ -50,6 +50,8 @@ export const useMembers = (
   const [totalPages, setTotalPages] = useState(0);
   // 초기값 true → 마운트 직후 "데이터 없음" 깜빡임 방지
   const [isLoading, setIsLoading] = useState(true);
+  const [pageFailed, setPageFailed] = useState(false);
+  const [initAttempt, setInitAttempt] = useState(0);
   const [locationStats, setLocationStats] = useState<Record<string, {
     total: number; expired: number; twoWeeks: number; oneMonth: number; active: number
   }>>({});
@@ -63,6 +65,7 @@ export const useMembers = (
   // 최신 요청만 화면 상태를 바꾸도록 보장한다. 대용량 목록 조회가 겹쳐도
   // 먼저 시작된 요청의 오래된 응답이 최신 목록을 덮어쓰지 않는다.
   const memberRequestIdRef = useRef(0);
+  const pageInFlight = useRef<Promise<unknown> | null>(null);
   const statsRequestIdRef = useRef(0);
 
   // settings state → ref 동기화
@@ -70,21 +73,42 @@ export const useMembers = (
 
   // ─── 회원 데이터 로드 ────────────────────────────────────────────────────
   const reloadMembers = useCallback(async (reportError = false) => {
-    if (!isCurrent() || !window.api?.getMembersPage) {
+    if (!isInitialized.current || !isCurrent()) return;
+    if (!window.api?.getMembersPage) {
       setIsLoading(false);
       return;
     }
     const requestId = ++memberRequestIdRef.current;
+    let redirectingPage = false;
     setIsLoading(true);
+    setPageFailed(false);
     try {
+      // Only the most recent pending filter may start after the current page.
+      if (pageInFlight.current) {
+        await pageInFlight.current.catch(() => undefined);
+        if (!isCurrent() || requestId !== memberRequestIdRef.current) return;
+      }
       const s = settingsRef.current;
-      const pageData = await window.api.getMembersPage({
+      const request = window.api.getMembersPage({
         page, limit, location: activeLocation,
         statusFilter: activeFilter, search: searchQuery,
         sortKey, sortDir,
         warningDays: s.warningDays, criticalDays: s.criticalDays,
       });
-      if (!isCurrent() || !pageData || requestId !== memberRequestIdRef.current) return;
+      pageInFlight.current = request;
+      const pageData = await request.finally(() => {
+        if (pageInFlight.current === request) pageInFlight.current = null;
+      });
+      if (!isCurrent() || requestId !== memberRequestIdRef.current) return;
+      if (!pageData) throw new Error('회원 조회 결과가 없습니다.');
+      // Dashboard moves to the last remaining page. Keep loading until that
+      // request finishes instead of publishing an empty out-of-range page.
+      if (pageData.totalPages > 0 && page > pageData.totalPages) {
+        redirectingPage = true;
+        setTotalCount(pageData.totalCount);
+        setTotalPages(pageData.totalPages);
+        return;
+      }
       const latest = await window.api.getSmsHistory({
         latest: pageData.members.map(member => ({
           index: member.index, phone: getMemberPhone(member),
@@ -102,22 +126,25 @@ export const useMembers = (
       setTotalCount(pageData.totalCount);
       setTotalPages(pageData.totalPages);
     } catch (e) {
-      if (requestId === memberRequestIdRef.current) {
+      if (isCurrent() && requestId === memberRequestIdRef.current) {
+        // Never enable actions on the previous filter's rows after a failed read.
+        setMembers([]);
+        setTotalCount(0);
+        setTotalPages(0);
+        setPageFailed(true);
         console.error('회원 로딩 실패:', e);
         if (reportError) throw e;
       }
     } finally {
-      if (requestId === memberRequestIdRef.current) {
+      if (isCurrent() && !redirectingPage && requestId === memberRequestIdRef.current) {
         setIsLoading(false);
       }
     }
   }, [page, limit, activeLocation, activeFilter, searchQuery, sortKey, sortDir, isCurrent]);
 
-  // reloadMembers ref 항상 최신 유지
-  useEffect(() => { reloadMembersRef.current = reloadMembers; }, [reloadMembers]);
-
-  // ─── filter/page/sort 변경 시 재로드 (초기화 + 억제 해제 이후에만) ─────
-  useEffect(() => {
+  // Invalidate older requests and lock actions before the new filter paints.
+  useLayoutEffect(() => {
+    reloadMembersRef.current = reloadMembers;
     if (!isInitialized.current) return;
     if (suppressEffect.current) {
       suppressEffect.current = false;
@@ -126,41 +153,53 @@ export const useMembers = (
     reloadMembers();
   }, [reloadMembers]);
 
-  // ─── 최초 초기화 (마운트 1회) ────────────────────────────────────────────
+  // A page retry alone cannot recover missing settings or location filters.
+  const retryMembers = useCallback(() => {
+    if (!isCurrent()) return;
+    if (isInitialized.current) {
+      void reloadMembersRef.current();
+      return;
+    }
+    setPageFailed(false);
+    setIsLoading(true);
+    setInitAttempt(value => value + 1);
+  }, [isCurrent]);
+
   useEffect(() => {
     let isMounted = true;
     mounted.current = true;
+    // An init retry may be cancelled independently of the login session.
+    const active = () => isMounted && isCurrent();
 
     const init = async () => {
       if (!window.api) { setIsLoading(false); return; }
+      if (!active()) return;
 
       // 1) settings
       let currentSettings = DEFAULT_SETTINGS;
       if (window.api.loadSettings) {
         const data = await window.api.loadSettings();
-        if (data && isMounted) {
+        if (!active()) return;
+        if (data) {
           currentSettings = { ...DEFAULT_SETTINGS, ...data };
           settingsRef.current = currentSettings;
           setSettings(currentSettings);
         }
       }
-      if (!isMounted) return;
-
       // 2) stats
       const statsData = await window.api.getLocationStats({
         warningDays: currentSettings.warningDays,
         criticalDays: currentSettings.criticalDays,
       });
-      if (statsData && isMounted) setLocationStats(statsData);
-
-      if (!isMounted) return;
+      if (!active()) return;
+      if (statsData) setLocationStats(statsData);
 
       isInitialized.current = true;
 
       // Dashboard의 위치 자동 선택(setActiveLocation)이 React 배치 처리된 뒤
       // 최신 reloadMembers(올바른 activeLocation 포함)를 1회만 호출
       setTimeout(() => {
-        if (isMounted) {
+        if (active()) {
           suppressEffect.current = false;
           reloadMembersRef.current();
         }
@@ -168,23 +207,28 @@ export const useMembers = (
     };
 
     void init().catch(error => {
-      if (isMounted) {
+      if (active()) {
         console.error('회원 정보 초기화 실패', error);
+        setPageFailed(true);
         setIsLoading(false);
       }
     });
     return () => { isMounted = false; mounted.current = false; };
-  }, []);
+  }, [initAttempt, isCurrent]);
 
   // ─── stats + SMS 리프레시 ────────────────────────────────────────────────
   const loadStats = useCallback(async () => {
     if (!isCurrent()) return;
     const requestId = ++statsRequestIdRef.current;
     const s = settingsRef.current;
-    const statsData = await window.api.getLocationStats({
-      warningDays: s.warningDays, criticalDays: s.criticalDays,
-    });
-    if (statsData && requestId === statsRequestIdRef.current) setLocationStats(statsData);
+    try {
+      const statsData = await window.api.getLocationStats({
+        warningDays: s.warningDays, criticalDays: s.criticalDays,
+      });
+      if (isCurrent() && statsData && requestId === statsRequestIdRef.current) setLocationStats(statsData);
+    } catch (error) {
+      if (isCurrent() && requestId === statsRequestIdRef.current) throw error;
+    }
 
   }, [isCurrent]);
 
@@ -212,14 +256,27 @@ export const useMembers = (
   const handleDeleteMembers = useCallback(async (targets: Member[]) => {
     checkSession();
     try {
-      await window.api!.deleteMembers(targets);
+      const result = await window.api!.deleteMembers(targets, { summaryOnly: true });
+      if (!Array.isArray(result) && result.blocked) {
+        if (isCurrent()) window.alert(result.message);
+        return;
+      }
+      if (!isCurrent()) return;
+      // Do not leave deleted rows selectable while the next page is being read.
+      const removed = new Set(targets.map(member => member.index));
+      setMembers(rows => rows.filter(member => !removed.has(member.index)));
     } catch (error) {
+      if (!isCurrent()) return;
       window.alert(error instanceof Error ? error.message : '회원 삭제에 실패했습니다.');
     }
+    if (!isCurrent()) return;
     setMemberRevision((value) => value + 1);
-    await loadStats();
-    await reloadMembersRef.current();
-  }, [loadStats, checkSession]);
+    const [, counts] = await Promise.allSettled([reloadMembersRef.current(), loadStats()]);
+    if (!isCurrent()) return;
+    if (counts.status === 'rejected') {
+      window.alert('회원 통계 갱신에 실패했습니다. 다시 로그인해 최신 통계를 확인해 주세요.');
+    }
+  }, [loadStats, checkSession, isCurrent]);
 
   const stats = useMemo(() => {
     if (!locationStats) return { total: 0, expired: 0, twoWeeks: 0, oneMonth: 0 };
@@ -279,9 +336,9 @@ export const useMembers = (
   }), [refreshAll]);
 
   return {
-    members, memberRevision, totalCount, totalPages, isLoading,
+    members, memberRevision, totalCount, totalPages, isLoading, pageFailed,
     stats, locationStats,
     handleUpload, handleDeleteMembers, handleExportExcel,
-    reloadMembers, refreshAll, settings, handleUpdateSettings,
+    reloadMembers, retryMembers, refreshAll, settings, handleUpdateSettings,
   };
 };

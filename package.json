@@ -34,8 +34,8 @@
     "release:minor": "npm version minor && git push --follow-tags",
     "release:major": "npm version major && git push --follow-tags",
     "firebase:setup": "node scripts/setup-firebase.mjs",
-    "firebase:deploy": "npx firebase-tools deploy --only firestore:rules,functions",
-    "firebase:deploy-rules": "npx firebase-tools deploy --only firestore:rules",
+    "firebase:deploy": "npx firebase-tools deploy --config firebase.spark.json --only firestore:rules",
+    "firebase:deploy-rules": "npx firebase-tools deploy --config firebase.spark.json --only firestore:rules",
     "firebase:deploy-admin": "npx firebase-tools deploy --only functions",
     "firebase:manage-temple": "node scripts/manage-temple-account.mjs",
     "firebase:manage-master": "node scripts/manage-temple-account.mjs --master"
